@@ -11,11 +11,213 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"math"
+	"net"
+	"os"
 	"strconv"
 	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v4"
 )
+
+// DefaultPath is the config file probed when -c/--config is not given.
+// When it is absent the service runs from flags and defaults, silently.
+var DefaultPath = "/etc/cached/config.yaml"
+
+// Built-in defaults, mirroring the spec's YAML prototype. Flags override
+// them, the config file overrides them, nothing else does.
+const (
+	DefaultListen          = "127.0.0.1:8080"
+	DefaultUnixSocketMode  = 0o660
+	DefaultH2C             = true
+	DefaultReadTimeout     = 30 * time.Second
+	DefaultWriteTimeout    = 0 // unlimited: large slow downloads must not be cut
+	DefaultIdleTimeout     = 120 * time.Second
+	DefaultMaxHeaderBytes  = 16 << 10
+	DefaultShutdownTimeout = 30 * time.Second
+	DefaultLogLevel        = "info"
+	DefaultLogFormat       = "json"
+)
+
+// CLI carries the values of the config-overriding flags. An empty string
+// means the flag was not given, which is how precedence stays observable:
+// flag > config file > default.
+type CLI struct {
+	Listen    string // --listen
+	Root      string // --root
+	CacheSize string // --cache-size, e.g. "40GiB"
+	LogLevel  string // --log-level
+	LogFormat string // --log-format
+}
+
+// Config is the effective runtime configuration after resolving
+// flag > config file > default. Load never returns a Config it has not
+// validated.
+type Config struct {
+	Server Server
+	HTTP   HTTP
+	Log    Log
+
+	// SourcePath is the config file actually read; empty when the
+	// effective configuration came from flags and defaults alone.
+	SourcePath string
+}
+
+// Server mirrors the YAML `server` section.
+type Server struct {
+	// Listen is either a TCP address ("127.0.0.1:8080") or a Unix socket
+	// path prefixed with "unix:".
+	Listen string
+
+	// Root is the repository root directory to serve.
+	Root string
+
+	// UnixSocketMode is applied to the socket file after listen, so the
+	// frontend's user can connect across restarts regardless of umask.
+	UnixSocketMode fs.FileMode
+}
+
+// HTTP mirrors the YAML `http` section.
+type HTTP struct {
+	H2C bool
+
+	ReadTimeout     time.Duration
+	WriteTimeout    time.Duration // 0 = unlimited
+	IdleTimeout     time.Duration
+	MaxHeaderBytes  int
+	ShutdownTimeout time.Duration
+}
+
+// Log mirrors the YAML `log` section.
+type Log struct {
+	Level  string
+	Format string
+}
+
+// Load resolves the effective configuration. A non-empty path must name
+// a readable YAML file; an empty path probes DefaultPath and silently
+// falls back to flags and defaults when it is absent. Malformed values
+// fail with errors naming the offending key.
+func Load(path string, cli CLI) (*Config, error) {
+	if path == "" {
+		if _, err := os.Stat(DefaultPath); err == nil {
+			path = DefaultPath
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("probe default config file: %w", err)
+		}
+	}
+
+	file := fileConfig{}
+	if path != "" {
+		if err := readFileConfig(path, &file); err != nil {
+			return nil, err
+		}
+	}
+
+	cfg, err := resolve(&file, cli)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SourcePath = path
+	return cfg, nil
+}
+
+// fileConfig is the YAML file shape. Only sections whose semantics this
+// slice owns are typed; later slices extend it with their own sections.
+type fileConfig struct {
+	Server serverFile `yaml:"server"`
+}
+
+type serverFile struct {
+	Listen string `yaml:"listen"`
+	Root   string `yaml:"root"`
+}
+
+// readFileConfig decodes one strict YAML document into out. The path is
+// included in parse errors so the operator knows which file is at fault.
+func readFileConfig(path string, out *fileConfig) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("config file: %w", err)
+	}
+	defer f.Close()
+
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true) // typos in typed sections abort startup
+	if err := dec.Decode(out); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty file: nothing to override
+		}
+		return fmt.Errorf("config file %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("config file %s: more than one YAML document", path)
+	}
+	return nil
+}
+
+// resolve applies precedence and validation to one loaded file.
+func resolve(file *fileConfig, cli CLI) (*Config, error) {
+	cfg := &Config{
+		Server: Server{
+			Listen:         pick(cli.Listen, file.Server.Listen, DefaultListen),
+			Root:           pick(cli.Root, file.Server.Root),
+			UnixSocketMode: DefaultUnixSocketMode,
+		},
+		HTTP: HTTP{
+			H2C:             DefaultH2C,
+			ReadTimeout:     DefaultReadTimeout,
+			WriteTimeout:    DefaultWriteTimeout,
+			IdleTimeout:     DefaultIdleTimeout,
+			MaxHeaderBytes:  DefaultMaxHeaderBytes,
+			ShutdownTimeout: DefaultShutdownTimeout,
+		},
+		Log: Log{Level: DefaultLogLevel, Format: DefaultLogFormat},
+	}
+	return cfg, validate(cfg)
+}
+
+// validate fail-fasts on values that could never serve: a malformed
+// listen address or a missing root.
+func validate(cfg *Config) error {
+	if err := validateListen("server.listen", cfg.Server.Listen); err != nil {
+		return err
+	}
+	if cfg.Server.Root == "" {
+		return fmt.Errorf("server.root: required (set --root or server.root in the config file)")
+	}
+	return nil
+}
+
+// validateListen accepts a TCP host:port form or a unix: socket path.
+// It does not guarantee bindability (ports, permissions) — that stays a
+// startup error, not a config error.
+func validateListen(key, addr string) error {
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		if path != "" {
+			return nil
+		}
+	} else if _, _, err := net.SplitHostPort(addr); err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: invalid address %q (want \"host:port\" or \"unix:/path/to/socket\")", key, addr)
+}
+
+// pick returns the first non-empty value: flag over config over default.
+func pick(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 // sizeUnits maps accepted binary (IEC) size suffixes to their multipliers.
 // Longest first so "40GiB" never matches the bare "B" suffix.

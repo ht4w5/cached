@@ -1,9 +1,148 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+// withDefaultPath points the probed default config path at a chosen
+// location, so Load("") tests are deterministic regardless of the machine
+// they run on.
+func withDefaultPath(t *testing.T, path string) {
+	t.Helper()
+	prev := DefaultPath
+	DefaultPath = path
+	t.Cleanup(func() { DefaultPath = prev })
+}
+
+// absentDefaultPath returns a path guaranteed not to exist.
+func absentDefaultPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "no-default-config.yaml")
+}
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// wantDefaults is the effective configuration when no flag and no file set
+// anything: the built-in defaults from the spec's YAML prototype.
+func wantDefaults() Config {
+	return Config{
+		Server: Server{
+			Listen:         "127.0.0.1:8080",
+			UnixSocketMode: 0o660,
+		},
+		HTTP: HTTP{
+			H2C:             true,
+			ReadTimeout:     30 * time.Second,
+			WriteTimeout:    0, // unlimited
+			IdleTimeout:     120 * time.Second,
+			MaxHeaderBytes:  16 << 10,
+			ShutdownTimeout: 30 * time.Second,
+		},
+		Log: Log{Level: "info", Format: "json"},
+	}
+}
+
+func TestLoadFlagsOnlyUsesDefaults(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	cfg, err := Load("", CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := wantDefaults()
+	want.Server.Root = "/srv/mirror"
+	if *cfg != want {
+		t.Errorf("Load flags-only = %+v, want %+v", *cfg, want)
+	}
+	if cfg.SourcePath != "" {
+		t.Errorf("SourcePath = %q, want empty (no file was read)", cfg.SourcePath)
+	}
+}
+
+func TestLoadMissingExplicitFileIsError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.yaml")
+	_, err := Load(missing, CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load(missing file) succeeded, want error")
+	}
+	for _, want := range []string{"config file", missing} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadAbsentDefaultFileIsNotAnError(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	// No -c given and the default path does not exist: flags and defaults
+	// only, no error.
+	cfg, err := Load("", CLI{Root: "/srv/mirror", Listen: "unix:/run/cached/cached.sock"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/run/cached/cached.sock" {
+		t.Errorf("listen = %q, want the --listen flag value", cfg.Server.Listen)
+	}
+	if cfg.SourcePath != "" {
+		t.Errorf("SourcePath = %q, want empty", cfg.SourcePath)
+	}
+}
+
+func TestLoadExistingDefaultFileIsUsed(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /from-default\n")
+	withDefaultPath(t, path)
+
+	cfg, err := Load("", CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Root != "/from-default" {
+		t.Errorf("root = %q, want the default file's value", cfg.Server.Root)
+	}
+	if cfg.SourcePath != path {
+		t.Errorf("SourcePath = %q, want %q", cfg.SourcePath, path)
+	}
+}
+
+func TestLoadRequiresRoot(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{})
+	if err == nil {
+		t.Fatal("Load without any root succeeded, want error")
+	}
+	for _, want := range []string{"server.root", "--root"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadRejectsBadListenAddress(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{Root: "/srv/mirror", Listen: "not an address"})
+	if err == nil {
+		t.Fatal("Load with malformed listen succeeded, want error")
+	}
+	for _, want := range []string{"server.listen", "not an address"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
 
 func TestParseSize(t *testing.T) {
 	const gib = 1 << 30
