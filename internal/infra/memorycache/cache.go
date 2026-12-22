@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"sync/atomic"
+	"time"
 
 	"github.com/ht4w5/cached/internal/domain"
 )
@@ -182,6 +183,7 @@ func (c *Cache) RecordHit(e *domain.Entry, bodyBytes int64) {
 	c.hits.Add(1)
 	c.bytesFromCache.Add(bodyBytes)
 	e.RecordHit(bodyBytes)
+	e.MarkAccessed(time.Now())
 }
 
 // RecordMiss counts one completed MISS response: the filling request,
@@ -256,6 +258,57 @@ func (c *Cache) Stats() domain.Stats {
 		st.Evictions += s.evictions.Load()
 	}
 	return st
+}
+
+// Entries snapshots every stored entry for the admin dump (/api/entries,
+// ticket 09): key, size, hit-path stats, retention segment, and times.
+// The order is unspecified — the caller sorts and limits. Each shard's
+// lock is held only while its own entries are read.
+func (c *Cache) Entries() []domain.EntryDump {
+	var dumps []domain.EntryDump
+	for _, s := range c.shards {
+		s.mu.Lock()
+		for _, e := range s.entries {
+			dumps = append(dumps, domain.EntryDump{
+				Key:         e.Key,
+				Size:        e.Size,
+				Hits:        e.Hits(),
+				BytesServed: e.BytesServed(),
+				Segment:     s.policy.Segment(e),
+				ModTime:     e.ModTime,
+				LastAccess:  e.AccessedAt(),
+			})
+		}
+		s.mu.Unlock()
+	}
+	return dumps
+}
+
+// Usage snapshots each shard's accounted+reserved bytes, in shard order,
+// for the per-shard gauges (ticket 09): path-hash skew is what they
+// surface (ADR-0002's per-shard quota trade-off).
+func (c *Cache) Usage() []domain.ShardUsage {
+	usage := make([]domain.ShardUsage, len(c.shards))
+	for i, s := range c.shards {
+		s.mu.Lock()
+		usage[i] = domain.ShardUsage{
+			Accounted: s.acc.accounted.Load(),
+			Reserved:  s.acc.reserved.Load(),
+		}
+		s.mu.Unlock()
+	}
+	return usage
+}
+
+// Flush drops every stored entry (the admin API's /api/flush, ticket
+// 09). In-flight reservations are untouched: a background loader whose
+// fill commits afterwards re-adds its entry — flush clears what is
+// stored now. A flush is maintenance, not pressure: nothing counts as
+// an eviction, keeping that counter a retention signal.
+func (c *Cache) Flush() {
+	for _, s := range c.shards {
+		s.flush()
+	}
 }
 
 // shard maps a key to its fixed partition. FNV-1a: fast,

@@ -82,6 +82,21 @@ func (s *shard) release(need int64) {
 	s.mu.Unlock()
 }
 
+// flush drops every stored entry — map, policy, accounted bytes —
+// without counting anything: an admin flush is maintenance, not
+// retention pressure. Caller takes nothing; flush holds the lock
+// itself. The frequency sketch is request history, not entry state,
+// and survives a flush.
+func (s *shard) flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.entries {
+		s.policy.Remove(e)
+		s.acc.accounted.Add(-accountedBytes(e.Key, int64(len(e.Bytes))))
+	}
+	clear(s.entries)
+}
+
 // commit stores the read bytes as the shard's entry for key, turning
 // the reservation into accounted bytes. A concurrent fill of the same
 // key may have committed first; the last committer wins and the earlier
@@ -96,8 +111,11 @@ func (s *shard) commit(key string, value []byte, st domain.FileStat, need int64)
 	}
 	// Admission is a validation: the bytes were just read from a file
 	// whose stat reported exactly this size and mtime, so the freshness
-	// window (ticket 05) starts here.
-	e.MarkValidated(time.Now())
+	// window (ticket 05) starts here — and it is the entry's first
+	// access as far as the admin dump's recency is concerned.
+	now := time.Now()
+	e.MarkValidated(now)
+	e.MarkAccessed(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.entries[key]; ok {
