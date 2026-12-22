@@ -360,6 +360,22 @@ func TestRecordAccumulatesDecisionAndEntryStats(t *testing.T) {
 	}
 }
 
+func TestRecordFillCountsByMode(t *testing.T) {
+	// Fill counters by mode (GLOSSARY: Fill) accumulate on the cache for
+	// the metrics slice (ticket 09); ticket 06's coalescing tests read
+	// them to prove one fill per coalesced group.
+	cache := newCache(t, 1<<20, 1)
+
+	cache.RecordFill(domain.FillSync)
+	cache.RecordFill(domain.FillSync)
+	cache.RecordFill(domain.FillAsync)
+
+	st := cache.Stats()
+	if st.SyncFills != 2 || st.AsyncFills != 1 {
+		t.Errorf("fills sync/async = %d/%d, want 2/1", st.SyncFills, st.AsyncFills)
+	}
+}
+
 func TestConcurrentFillsHoldCapInvariantAndZeroDrift(t *testing.T) {
 	// The hard cap is the ticket's core promise: under fuzzed
 	// concurrent fills — duplicate keys, over-quota candidates, injected

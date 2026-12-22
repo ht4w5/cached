@@ -11,6 +11,19 @@ const (
 // Decision is how one response was produced.
 type Decision string
 
+// FillMode is how one fill was executed (GLOSSARY: Fill): sync fills
+// make the request wait and then serve from RAM; async fills stream
+// the request immediately while one background loader fills the entry
+// (GLOSSARY: Loader). The rules slice (ticket 07) reuses these values
+// for its fill-aspect overrides, and the metrics slice (09) labels the
+// fill counters with them.
+type FillMode string
+
+const (
+	FillSync  FillMode = "sync"  // the request waited for the fill
+	FillAsync FillMode = "async" // streamed while a loader filled
+)
+
 // Stats is a point-in-time snapshot of the cache's counters: serving
 // decisions, bytes served, and the memory accounting behind the hard
 // cap. The retention slice (04) and the admin/metrics slice (09) read it
@@ -32,6 +45,11 @@ type Stats struct {
 	AccountedBytes int64
 	ReservedBytes  int64
 	Evictions      int64
+
+	// Fills by mode, one per executed fill (coalesced groups count
+	// once — singleflight dedupes the execution, not the requests).
+	SyncFills  int64
+	AsyncFills int64
 }
 
 // Cache stores whole-file entries under string keys with a hard byte
@@ -72,6 +90,12 @@ type Cache interface {
 	// RecordBypass counts one completed BYPASS response of bodyBytes
 	// streamed from the origin.
 	RecordBypass(bodyBytes int64)
+
+	// RecordFill counts one executed fill of mode (GLOSSARY: Fill).
+	// The serving use case reports each singleflight-executed fill — a
+	// coalesced group reports once — so the fill counters double as the
+	// coalescing observable for tests and metrics.
+	RecordFill(mode FillMode)
 
 	// Stats snapshots the counters.
 	Stats() Stats

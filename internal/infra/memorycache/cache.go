@@ -36,10 +36,12 @@ type Options struct {
 type Cache struct {
 	shards []*shard
 
-	// Serving counters (decisions and bytes delivered) for the later
-	// admin/metrics slice; the memory counters live on the shards.
+	// Serving counters (decisions, bytes delivered, fills by mode) for
+	// the later admin/metrics slice; the memory counters live on the
+	// shards.
 	hits, misses, bypasses        atomic.Int64
 	bytesFromCache, bytesFromDisk atomic.Int64
+	syncFills, asyncFills         atomic.Int64
 }
 
 // compile-time interface check.
@@ -145,6 +147,16 @@ func (c *Cache) RecordBypass(bodyBytes int64) {
 	c.bytesFromDisk.Add(bodyBytes)
 }
 
+// RecordFill counts one executed fill of mode (GLOSSARY: Fill).
+func (c *Cache) RecordFill(mode domain.FillMode) {
+	switch mode {
+	case domain.FillSync:
+		c.syncFills.Add(1)
+	case domain.FillAsync:
+		c.asyncFills.Add(1)
+	}
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
 	st := domain.Stats{
@@ -153,6 +165,8 @@ func (c *Cache) Stats() domain.Stats {
 		Bypasses:             c.bypasses.Load(),
 		BytesServedFromCache: c.bytesFromCache.Load(),
 		BytesServedFromDisk:  c.bytesFromDisk.Load(),
+		SyncFills:            c.syncFills.Load(),
+		AsyncFills:           c.asyncFills.Load(),
 	}
 	for _, s := range c.shards {
 		s.mu.Lock()
