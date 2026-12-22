@@ -9,7 +9,7 @@ entry-size cutoff but never the hard cap. (ADR-0003.)
 **Blocked by:** 04 (W-TinyLFU retention — `always` skips admission), 05 (freshness — `revalidate` aspect),
 06 (fill modes — `fill` aspect).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] All matchers work: `path_exact`, `path_prefix`, `path_suffix`, `path_regex` (user-anchored, compiled at startup), `path_glob`, `size_above`/`size_below` (entry size on hits, stat size on misses — no extra IO), `path_type: file|dir|any`
 - [x] Conditions within one rule AND together; unset aspects inherit the global policy
@@ -74,3 +74,7 @@ entry-size cutoff but never the hard cap. (ADR-0003.)
   admission test, always + over-cap file → BYPASS + warn, exception-by-ordering end to end, and the
   STALE/BYPASS pin). Config typing is fail-fast with rule-indexed key-named errors, and
   `--check-config` exercises rule compilation (spec CLI contract, pinned in `cmd/cached` tests).
+
+## Answer
+
+Path rules merged to `spec/cached` in merge commit `25b406d` ("merge: ticket 07 — path rules"). All checklist items done TDD-first at the `domain.RuleSet` seam (seam 3) plus HTTP-boundary end-to-end tests; gates green at the merge. Key facts: all matchers AND-composed, linear first-match-wins per ADR-0003, fail-fast rule validation wired into `--check-config`; `cache: always` waives the admission verdict and entry-size cutoff but never the hard cap (`FillAlways` + `ErrCapRefused` → BYPASS + warn counter); the STALE-refill-streamed-as-BYPASS behavior is now deliberate and test-pinned (GLOSSARY's "async fill in flight" clause). Downstream hooks for 08 (`PathTypeDir`, `Never(path, typ)`) and 09 (four rule counters in `domain.Stats`, typed `Rules` for the config dump) recorded in `## Comments` above.
