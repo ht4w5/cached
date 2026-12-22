@@ -178,9 +178,8 @@ func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countin
 // delivers firstN bytes (0 = a full chunk, like a real file read, which
 // is what makes a streaming response actually flush its headers), and
 // every later Read blocks until the gate closes. Stat passes through
-// but is counted — the coalescing tests wait for "every request has
-// passed the miss decision", and a buffered count of started first
-// reads gives the async tests "every request is streaming".
+// but is counted, so a test can wait for "every request has passed the
+// miss decision".
 type gatedSource struct {
 	domain.FileSource
 	name   string
@@ -189,7 +188,6 @@ type gatedSource struct {
 
 	gate    chan struct{}
 	release sync.Once
-	started chan struct{}
 }
 
 func newGatedSource(src domain.FileSource, name string, firstN int) *gatedSource {
@@ -198,7 +196,6 @@ func newGatedSource(src domain.FileSource, name string, firstN int) *gatedSource
 		name:       name,
 		firstN:     firstN,
 		gate:       make(chan struct{}),
-		started:    make(chan struct{}, 32),
 	}
 }
 
@@ -221,15 +218,9 @@ func (g *gatedSource) Open(name string) (domain.File, error) {
 	return &gatedFile{File: f, g: g}, nil
 }
 
-func (g *gatedSource) noteStarted() {
-	select {
-	case g.started <- struct{}{}:
-	default:
-	}
-}
-
-// gatedFile delivers one byte per handle, then blocks every further
-// read on the owning source's gate.
+// gatedFile delivers firstN bytes from the first read of each handle
+// (a full chunk when firstN is 0), then blocks every further read on
+// the owning source's gate.
 type gatedFile struct {
 	domain.File
 	g    *gatedSource
@@ -243,11 +234,7 @@ func (f *gatedFile) Read(p []byte) (int, error) {
 		if f.g.firstN > 0 && len(p) > f.g.firstN {
 			q = p[:f.g.firstN]
 		}
-		n, err := f.File.Read(q)
-		if n > 0 {
-			f.g.noteStarted()
-		}
-		return n, err
+		return f.File.Read(q)
 	}
 	<-f.g.gate
 	return f.File.Read(p)
@@ -756,6 +743,99 @@ func TestConcurrentSyncMissesShareOneFill(t *testing.T) {
 	}
 	if st.BytesServedFromCache != n*fileSize {
 		t.Errorf("bytes served from cache = %d, want %d", st.BytesServedFromCache, n*fileSize)
+	}
+}
+
+func TestConcurrentAsyncMissesShareOneLoader(t *testing.T) {
+	// The async coalescing contract: N concurrent misses for the same
+	//	path spawn exactly one background loader while every request
+	//	streams independently. spawnLoader runs before a request's stream
+	//	opens, so n+1 origin opens (n stream handles plus the loader's)
+	//	with the fill held open prove all n misses registered under one
+	//	in-flight loader.
+	const n = 8
+	srv, src, cache, _, gate := newGatedServer(t, cacheOptions{
+		cap:          32 << 20, // per-shard quota 1MiB: big.bin fits
+		maxEntrySize: 1 << 30,
+		syncFillMax:  4096, // big.bin is async territory
+		shards:       32,
+	}, "big.bin", 0)
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+
+	type result struct {
+		status string
+		body   string
+	}
+	results := make(chan result, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := client.Get(srv.URL + "/big.bin")
+			if err != nil {
+				t.Errorf("concurrent GET: %v", err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			results <- result{status: resp.Header.Get("Cached-Status"), body: string(body)}
+		}()
+	}
+	close(start)
+
+	pollUntil(t, 5*time.Second, "misses did not stream under a loader", func() bool {
+		return src.opens.Load() >= n+1 && cache.Stats().ReservedBytes > 0
+	})
+	gate.releaseGate()
+
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r.status != "BYPASS" {
+			t.Errorf("streaming miss Cached-Status = %q, want BYPASS", r.status)
+		}
+		if r.body != bigContent() {
+			t.Error("streaming miss body differs from the origin bytes")
+		}
+	}
+
+	if got := src.opens.Load(); got != n+1 {
+		t.Errorf("origin opens = %d, want %d (one handle per stream plus one loader)", got, n+1)
+	}
+	pollUntil(t, 5*time.Second, "background fill did not complete", func() bool {
+		return cache.Stats().Entries == 1
+	})
+	st := cache.Stats()
+	if st.SyncFills != 0 || st.AsyncFills != 1 {
+		t.Errorf("fills sync/async = %d/%d, want 0/1 (one loader for all misses)", st.SyncFills, st.AsyncFills)
+	}
+	if st.Bypasses != n || st.Hits != 0 || st.Misses != 0 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 0/0/%d", st.Hits, st.Misses, st.Bypasses, n)
+	}
+	if st.BytesServedFromDisk != n*bigSize {
+		t.Errorf("bytes served from disk = %d, want %d", st.BytesServedFromDisk, n*bigSize)
+	}
+
+	// The next request hits the entry the shared loader filled.
+	opensAfter := src.opens.Load()
+	resp, err := client.Get(srv.URL + "/big.bin")
+	if err != nil {
+		t.Fatalf("GET after loaders: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Errorf("GET after loaders Cached-Status = %q, want HIT", got)
+	}
+	if string(body) != bigContent() {
+		t.Error("HIT body differs from the origin bytes")
+	}
+	if got := src.opens.Load(); got != opensAfter {
+		t.Errorf("origin opens on HIT = %d more, want 0", got-opensAfter)
 	}
 }
 

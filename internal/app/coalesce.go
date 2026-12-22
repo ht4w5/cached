@@ -121,17 +121,21 @@ func (s *FileServer) fillAsync(name, urlPath string) (ServeFile, error) {
 	return s.streamOrigin(name, urlPath)
 }
 
-// spawnLoader starts one background loader for name; concurrent misses
-// for the same key share at most one loader, while every request streams
-// independently — nobody waits for the loader.
+// spawnLoader starts the one background loader for name while none
+// is already running: the singleflight window is the whole load, so
+// concurrent misses for the same key share it. The result channel is
+// dropped on purpose — its buffered send never blocks, and a streaming
+// client never waits for a background fill (PLAN, coalescing
+// semantics: singleflight dedupes only the spawn).
 func (s *FileServer) spawnLoader(name string) {
-	go func() {
+	_ = s.fills.async.DoChan(name, func() (any, error) {
 		if !s.fills.loaderEnter() {
-			return // shutting down: no new loads
+			return nil, nil // shutting down: no new loads
 		}
 		defer s.fills.loaderLeave()
 		s.load(name)
-	}()
+		return nil, nil
+	})
 }
 
 // load is one background fill: the same reserve-before-read Fill as
