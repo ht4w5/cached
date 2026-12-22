@@ -478,6 +478,50 @@ func TestLoadUnknownKeysInShippedSectionsFail(t *testing.T) {
 	}
 }
 
+func TestLoadYAMLSyntaxErrorNamesTheFile(t *testing.T) {
+	path := writeConfig(t, "server:\n  listen [broken\n")
+
+	_, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load with broken YAML succeeded, want error")
+	}
+	for _, want := range []string{"config file", path} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadEmptyConfigFileUsesDefaults(t *testing.T) {
+	for _, tt := range []struct{ name, body string }{
+		{"empty", ""},
+		{"comments", "# nothing configured\n# yet\n"},
+	} {
+		cfg, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err != nil {
+			t.Fatalf("%s: Load: %v", tt.name, err)
+		}
+		if cfg.Server.Listen != DefaultListen {
+			t.Errorf("%s: listen = %q, want default", tt.name, cfg.Server.Listen)
+		}
+		if cfg.HTTP.ReadTimeout != DefaultReadTimeout {
+			t.Errorf("%s: read timeout = %v, want default", tt.name, cfg.HTTP.ReadTimeout)
+		}
+	}
+}
+
+func TestLoadRejectsMultiDocumentFile(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /one\n---\nserver:\n  root: /two\n")
+
+	_, err := Load(path, CLI{})
+	if err == nil {
+		t.Fatal("Load of a two-document file succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "more than one YAML document") {
+		t.Errorf("error = %q, want the multi-document complaint", err)
+	}
+}
+
 func TestLoadMalformedHTTPValuesFailWithKeyNames(t *testing.T) {
 	tests := []struct {
 		body string
