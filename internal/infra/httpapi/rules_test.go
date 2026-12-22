@@ -459,44 +459,84 @@ func TestCacheAlwaysNeverOverridesTheHardCap(t *testing.T) {
 	// cannot fit under the hard cap streams BYPASS and bumps the warn
 	// counter (the OOM guard; PLAN, two limits). A cap of 300 bytes
 	// cannot hold any fixture file once overhead is charged.
-	srv, src, cache := newRulesServer(t, cacheOptions{
-		cap:          300,
-		maxEntrySize: 1 << 30,
-		shards:       32,
-	}, []domain.Rule{{
-		Match:   domain.MatchSpec{PathPrefix: "/"},
-		Aspects: domain.Aspects{Cache: domain.CacheAlways},
-	}})
+	t.Run("sync forced fill", func(t *testing.T) {
+		srv, src, cache := newRulesServer(t, cacheOptions{
+			cap:          300,
+			maxEntrySize: 1 << 30,
+			shards:       32,
+		}, []domain.Rule{{
+			Match:   domain.MatchSpec{PathPrefix: "/"},
+			Aspects: domain.Aspects{Cache: domain.CacheAlways},
+		}})
 
-	for i := 0; i < 2; i++ {
-		resp, body := get(t, srv, "/big.bin")
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %d: status = %d, want 200", i+1, resp.StatusCode)
+		for i := 0; i < 2; i++ {
+			resp, body := get(t, srv, "/big.bin")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %d: status = %d, want 200", i+1, resp.StatusCode)
+			}
+			if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+				t.Errorf("GET %d Cached-Status = %q, want BYPASS (the cap refused the forced fill)", i+1, got)
+			}
+			if string(body) != bigContent() {
+				t.Errorf("GET %d body differs from the origin bytes", i+1)
+			}
 		}
+
+		st := cache.Stats()
+		if st.Entries != 0 || st.AccountedBytes != 0 || st.ReservedBytes != 0 {
+			t.Errorf("cache after refused forced fills: entries=%d accounted=%d reserved=%d, want all 0",
+				st.Entries, st.AccountedBytes, st.ReservedBytes)
+		}
+		if st.RuleAlwaysCapRefusals != 2 {
+			t.Errorf("always-cap refusals = %d, want 2 (one per executed forced fill)", st.RuleAlwaysCapRefusals)
+		}
+		if st.RuleForcedAdmissions != 0 {
+			t.Errorf("forced admissions = %d, want 0 (nothing was stored)", st.RuleForcedAdmissions)
+		}
+		// Each refused forced fill opened one handle for the read attempt
+		// and fell back to a second handle for the streamed copy.
+		if got := src.opens.Load(); got != 4 {
+			t.Errorf("origin opens = %d, want 4 (a fill attempt plus a streamed copy per GET)", got)
+		}
+	})
+
+	t.Run("async forced fill", func(t *testing.T) {
+		// The same refusal inside the background loader: the request
+		// already streamed, so the refused fill is silent — except for
+		// the warn counter, which is exactly how operators see a rule
+		// that can never be satisfied.
+		srv, _, cache := newRulesServer(t, cacheOptions{
+			cap:          300,
+			maxEntrySize: 1 << 30,
+			syncFillMax:  4096, // big.bin is async territory
+			shards:       32,
+		}, []domain.Rule{{
+			Match:   domain.MatchSpec{PathPrefix: "/big"},
+			Aspects: domain.Aspects{Cache: domain.CacheAlways},
+		}})
+
+		resp, body := get(t, srv, "/big.bin")
 		if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
-			t.Errorf("GET %d Cached-Status = %q, want BYPASS (the cap refused the forced fill)", i+1, got)
+			t.Fatalf("forced-async GET Cached-Status = %q, want BYPASS", got)
 		}
 		if string(body) != bigContent() {
-			t.Errorf("GET %d body differs from the origin bytes", i+1)
+			t.Error("forced-async body differs from the origin bytes")
 		}
-	}
+		pollUntil(t, 5*time.Second, "the refused loader attempt did not run", func() bool {
+			return cache.Stats().RuleAlwaysCapRefusals == 1
+		})
 
-	st := cache.Stats()
-	if st.Entries != 0 || st.AccountedBytes != 0 || st.ReservedBytes != 0 {
-		t.Errorf("cache after refused forced fills: entries=%d accounted=%d reserved=%d, want all 0",
-			st.Entries, st.AccountedBytes, st.ReservedBytes)
-	}
-	if st.RuleAlwaysCapRefusals != 2 {
-		t.Errorf("always-cap refusals = %d, want 2 (one per executed forced fill)", st.RuleAlwaysCapRefusals)
-	}
-	if st.RuleForcedAdmissions != 0 {
-		t.Errorf("forced admissions = %d, want 0 (nothing was stored)", st.RuleForcedAdmissions)
-	}
-	// Each refused forced fill opened one handle for the read attempt
-	// and fell back to a second handle for the streamed copy.
-	if got := src.opens.Load(); got != 4 {
-		t.Errorf("origin opens = %d, want 4 (a fill attempt plus a streamed copy per GET)", got)
-	}
+		st := cache.Stats()
+		if st.Entries != 0 || st.ReservedBytes != 0 {
+			t.Errorf("cache after the refused loader: entries=%d reserved=%d, want 0/0", st.Entries, st.ReservedBytes)
+		}
+		if st.RuleForcedAdmissions != 0 {
+			t.Errorf("forced admissions = %d, want 0", st.RuleForcedAdmissions)
+		}
+		if st.AsyncFills != 1 {
+			t.Errorf("async fills = %d, want 1 (the loader ran once)", st.AsyncFills)
+		}
+	})
 }
 
 func TestExceptionRuleOrderedFirstWins(t *testing.T) {
