@@ -756,3 +756,241 @@ func equal(a, b []string) bool {
 	}
 	return true
 }
+
+func TestAPIRefreshUncachedPathIsNoOp(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	// A path that exists on the origin but was never cached, and one
+	// that does not exist at all: both not_cached, and neither fills
+	// anything (no store, no origin read).
+	opens := f.src.opens.Load()
+	for _, path := range []string{"file.txt", "/file.txt", "no-such-file"} {
+		resp, body := adminPost(t, f.admin.URL+"/api/refresh?path="+urlQueryEscape(path))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("refresh %q: status %d, want 200 (body %q)", path, resp.StatusCode, body)
+		}
+		var got refreshJSON
+		decodeJSON(t, "/api/refresh", body, &got)
+		if got.Status != "not_cached" {
+			t.Errorf("refresh %q status = %q, want not_cached", path, got.Status)
+		}
+	}
+	if st := f.cache.Stats(); st.Entries != 0 || st.SyncFills != 0 || st.AsyncFills != 0 {
+		t.Errorf("uncached refresh did work: entries %d fills %d/%d, want none", st.Entries, st.SyncFills, st.AsyncFills)
+	}
+	if f.src.opens.Load() != opens {
+		t.Errorf("uncached refresh opened the origin %d times, want 0", f.src.opens.Load()-opens)
+	}
+
+	// The path parameter is required.
+	resp, body := adminPost(t, f.admin.URL+"/api/refresh")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("refresh without path: status %d, want 400 (body %q)", resp.StatusCode, body)
+	}
+}
+
+func TestAPIRefreshUnchangedPathConfirmsEntry(t *testing.T) {
+	// revalidate_ttl batches per-hit stats, so the refresh's forced
+	// revalidation is observable: the entry's window re-arms and the
+	// next hit skips its stat.
+	f := newAdminFixture(t, `
+cache:
+  revalidate_ttl: 1h
+`)
+
+	mainGet(t, f, "/file.txt") // MISS: one stat from the fill
+	stats := f.src.stats.Load()
+
+	resp, body := adminPost(t, f.admin.URL+"/api/refresh?path=file.txt")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var got refreshJSON
+	decodeJSON(t, "/api/refresh", body, &got)
+	if got.Status != "refreshed" {
+		t.Fatalf("unchanged refresh status = %q, want refreshed", got.Status)
+	}
+
+	// The forced revalidation stat happened (and nothing re-filled).
+	if n := f.src.stats.Load(); n != stats+1 {
+		t.Errorf("origin stats after refresh = %d, want %d (the forced revalidation)", n, stats+1)
+	}
+	st := f.cache.Stats()
+	if st.SyncFills != 1 || st.Entries != 1 {
+		t.Errorf("unchanged refresh refilled: fills %d entries %d, want the original 1/1", st.SyncFills, st.Entries)
+	}
+
+	// The confirmed entry serves as a HIT, and the freshness window
+	// (re-armed by the refresh) lets that hit skip its own stat.
+	r, body := mainGet(t, f, "/file.txt")
+	if r.Header.Get("Cached-Status") != "HIT" || len(body) != fileSize {
+		t.Fatalf("GET after refresh: %q, want HIT without origin work", r.Header.Get("Cached-Status"))
+	}
+	if n := f.src.stats.Load(); n != stats+1 {
+		t.Errorf("origin stats after the post-refresh hit = %d, want %d (the hit skipped its revalidation)", n, stats+1)
+	}
+}
+
+func TestAPIRefreshChangedSmallPathRefillsSynchronously(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	mainGet(t, f, "/file.txt") // MISS, one origin open from the fill
+	opens := f.src.opens.Load()
+
+	rewriteFixtureFile(t, f, "file.txt", strings.Repeat("x", 500))
+	resp, body := adminPost(t, f.admin.URL+"/api/refresh?path=/file.txt")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var got refreshJSON
+	decodeJSON(t, "/api/refresh", body, &got)
+	if got.Status != "refreshed" {
+		t.Fatalf("changed sync refresh status = %q, want refreshed", got.Status)
+	}
+
+	// The refill re-read the origin once.
+	if n := f.src.opens.Load(); n != opens+1 {
+		t.Errorf("origin opens after refresh = %d, want %d (one refill read)", n, opens+1)
+	}
+	if st := f.cache.Stats(); st.SyncFills != 2 {
+		t.Errorf("sync fills = %d, want 2 (the miss and the refresh refill)", st.SyncFills)
+	}
+
+	// The next request HITs with the new bytes: refresh already did
+	// the work, no STALE detour for the client.
+	r, body := mainGet(t, f, "/file.txt")
+	if r.Header.Get("Cached-Status") != "HIT" || len(body) != 500 {
+		t.Fatalf("GET after refresh: status %q len %d, want HIT of 500 new bytes",
+			r.Header.Get("Cached-Status"), len(body))
+	}
+}
+
+func TestAPIRefreshChangedLargePathRefillsInBackground(t *testing.T) {
+	// sync_fill_max 1KiB puts big.bin (256KiB) in async territory.
+	f := newAdminFixture(t, `
+cache:
+  sync_fill_max: 1KiB
+`)
+
+	// Fill big.bin through the normal pipeline and wait for the
+	// background loader.
+	mainGet(t, f, "/big.bin")
+	pollUntil(t, 2*time.Second, "background fill of big.bin", func() bool {
+		r, _ := mainGet(t, f, "/big.bin")
+		return r.Header.Get("Cached-Status") == "HIT"
+	})
+
+	rewriteFixtureFile(t, f, "big.bin", strings.Repeat("y", 300*1024))
+	resp, body := adminPost(t, f.admin.URL+"/api/refresh?path=big.bin")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var got refreshJSON
+	decodeJSON(t, "/api/refresh", body, &got)
+	if got.Status != "refreshing" {
+		t.Fatalf("changed async refresh status = %q, want refreshing (returned immediately)", got.Status)
+	}
+
+	// The background refill lands; the next request then HITs the new
+	// bytes.
+	pollUntil(t, 2*time.Second, "background refresh refill of big.bin", func() bool {
+		r, body := mainGet(t, f, "/big.bin")
+		return r.Header.Get("Cached-Status") == "HIT" && len(body) == 300*1024
+	})
+	if st := f.cache.Stats(); st.AsyncFills < 2 {
+		t.Errorf("async fills = %d, want at least 2 (the miss loader and the refresh loader)", st.AsyncFills)
+	}
+}
+
+func TestAPIEvictAndFlushAreObservableThroughServing(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	mainGet(t, f, "/file.txt") // MISS
+	mainGet(t, f, "/big.bin")  // MISS
+
+	// Evict one path: evicted true once, false after, and the serving
+	// path re misses it while the other entry survives.
+	resp, body := adminPost(t, f.admin.URL+"/api/evict?path=file.txt")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("evict: status %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var ev evictJSON
+	decodeJSON(t, "/api/evict", body, &ev)
+	if !ev.Evicted || ev.Path != "file.txt" {
+		t.Errorf("evict body = %+v, want {file.txt true}", ev)
+	}
+	resp, body = adminPost(t, f.admin.URL+"/api/evict?path=file.txt")
+	decodeJSON(t, "second evict", body, &ev)
+	if ev.Evicted {
+		t.Error("second evict reports true, want false (already gone)")
+	}
+	resp, body = adminPost(t, f.admin.URL+"/api/evict?path=never-cached.txt")
+	decodeJSON(t, "uncached evict", body, &ev)
+	if ev.Evicted {
+		t.Error("uncached evict reports true, want false")
+	}
+	resp, body = adminPost(t, f.admin.URL+"/api/evict")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("evict without path: status %d, want 400 (body %q)", resp.StatusCode, body)
+	}
+
+	if r, _ := mainGet(t, f, "/file.txt"); r.Header.Get("Cached-Status") != "MISS" {
+		t.Errorf("GET after evict = %q, want MISS", r.Header.Get("Cached-Status"))
+	}
+	if r, _ := mainGet(t, f, "/big.bin"); r.Header.Get("Cached-Status") != "HIT" {
+		t.Errorf("GET of the surviving entry = %q, want HIT", r.Header.Get("Cached-Status"))
+	}
+
+	// The leading-slash form addresses the same key.
+	resp, body = adminPost(t, f.admin.URL+"/api/evict?path=/big.bin")
+	decodeJSON(t, "slash-form evict", body, &ev)
+	if !ev.Evicted {
+		t.Error("evict of /big.bin reports false, want true (slash form accepted)")
+	}
+
+	// Flush drops everything: both paths re miss, the dump is empty,
+	// and nothing counted as an eviction (flush is maintenance).
+	mainGet(t, f, "/file.txt")
+	mainGet(t, f, "/big.bin")
+	resp, body = adminPost(t, f.admin.URL+"/api/flush")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("flush: status %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `"flushed": true`) {
+		t.Errorf("flush body = %q, want flushed true", body)
+	}
+	// The dump confirms the flush before any request refills: empty,
+	// and nothing counted as an eviction (flush is maintenance, not
+	// pressure).
+	_, dumpBody := adminGet(t, f.admin.URL+"/api/entries")
+	var dump entriesResponseJSON
+	decodeJSON(t, "/api/entries after flush", dumpBody, &dump)
+	if dump.Total != 0 {
+		t.Errorf("entries after flush = %d, want 0", dump.Total)
+	}
+	if st := f.cache.Stats(); st.Evictions != 0 {
+		t.Errorf("evictions after flush = %d, want 0 (flush is not pressure)", st.Evictions)
+	}
+
+	// Both paths re miss — the next requests refill them through the
+	// normal pipeline.
+	for _, path := range []string{"/file.txt", "/big.bin"} {
+		if r, _ := mainGet(t, f, path); r.Header.Get("Cached-Status") != "MISS" {
+			t.Errorf("GET %s after flush = %q, want MISS", path, r.Header.Get("Cached-Status"))
+		}
+	}
+
+	// The POST endpoints enforce their method with a JSON 405.
+	resp, body = adminGet(t, f.admin.URL+"/api/flush")
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET /api/flush: status %d, want 405 (body %q)", resp.StatusCode, body)
+	}
+	if allow := resp.Header.Get("Allow"); allow != http.MethodPost {
+		t.Errorf("Allow = %q, want POST", allow)
+	}
+}
+
+// urlQueryEscape escapes one query value the way a URL wants it.
+func urlQueryEscape(s string) string {
+	return strings.ReplaceAll(s, "/", "%2F")
+}

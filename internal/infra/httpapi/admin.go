@@ -10,10 +10,12 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -58,6 +60,9 @@ func NewAdmin(files *app.FileServer, cache *memorycache.Cache, src domain.FileSo
 	mux.HandleFunc("/api/config", a.requireGet(a.handleConfig))
 	mux.HandleFunc("/api/stats", a.requireGet(a.handleStats))
 	mux.HandleFunc("/api/entries", a.requireGet(a.handleEntries))
+	mux.HandleFunc("/api/refresh", a.requirePost(a.handleRefresh))
+	mux.HandleFunc("/api/evict", a.requirePost(a.handleEvict))
+	mux.HandleFunc("/api/flush", a.requirePost(a.handleFlush))
 	mux.HandleFunc("/", a.handleNotFound)
 	a.router = a.logRequests(mux)
 	return a
@@ -258,6 +263,68 @@ type entryJSON struct {
 	ModTime     string `json:"modtime"`
 	LastAccess  string `json:"last_access"`
 }
+
+// --- /api/refresh, /api/evict, /api/flush ---
+
+// handleRefresh force-revalidates one cached path (GLOSSARY: Refresh):
+// changed -> evict + refill through the normal pipeline; unchanged ->
+// the stored entry is confirmed; not cached -> no-op. ?path=<rel>,
+// with or without the leading slash. Returns immediately either way.
+func (a *Admin) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing path: /api/refresh?path=<rel>")
+		return
+	}
+	status, err := a.files.Refresh(path)
+	if err != nil {
+		if errors.Is(err, app.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, refreshJSON{Path: path, Status: string(status)})
+}
+
+// refreshJSON is the /api/refresh response.
+type refreshJSON struct {
+	Path   string `json:"path"`
+	Status string `json:"status"` // refreshed | refreshing | not_cached
+}
+
+// handleEvict drops the one entry stored under ?path=<rel>. Listings
+// are addressed the same way once the autoindex slice stores them;
+// today the cache's keys are root-relative file paths, and a path that
+// matches nothing simply reports evicted: false.
+func (a *Admin) handleEvict(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing path: /api/evict?path=<rel>")
+		return
+	}
+	writeJSON(w, http.StatusOK, evictJSON{Path: path, Evicted: a.cache.Evict(cacheKey(path))})
+}
+
+// evictJSON is the /api/evict response.
+type evictJSON struct {
+	Path    string `json:"path"`
+	Evicted bool   `json:"evicted"`
+}
+
+// handleFlush drops every stored entry: maintenance without a
+// restart. In-flight fills complete on their own (a loader may
+// re-add its entry right after); nothing counts as an eviction.
+func (a *Admin) handleFlush(w http.ResponseWriter, r *http.Request) {
+	a.cache.Flush()
+	writeJSON(w, http.StatusOK, map[string]bool{"flushed": true})
+}
+
+// cacheKey maps a ?path= value to the cache's key form: the
+// root-relative origin name, tolerating the leading slash operators
+// naturally paste from a URL path.
+func cacheKey(path string) string { return strings.TrimPrefix(path, "/") }
 
 // --- /metrics and /api/stats ---
 
