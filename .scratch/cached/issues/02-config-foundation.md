@@ -8,7 +8,7 @@ schema.
 
 **Blocked by:** 01 (walking skeleton).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] YAML drives listen address, root, Unix socket mode, and the HTTP knobs (h2c toggle, read/idle timeouts, write timeout 0 = unlimited, max header bytes, shutdown drain deadline)
 - [x] Size and duration strings parse with binary units and Go durations; malformed values fail startup with a clear message naming the key
@@ -28,3 +28,7 @@ schema.
 - `--check-config` validates config only — no fs probing, no bind attempt; root reachability and bindability stay serve-time errors. It also rejects a config that could never serve (e.g. missing root anywhere).
 - `config.DefaultPath` is a package var; `cmd/cached`'s `TestMain` pins it to a nonexistent temp path so flags-only test runs never probe the host's real `/etc/cached/config.yaml` (child processes inherit the guard via their own `TestMain`).
 - `config.example.yaml` documents the shipped schema (server/http/log + a note that cache/admin/autoindex/rules keys are accepted but owned by later slices); verified live via `cached --config config.example.yaml --check-config` → `config OK`.
+
+## Answer
+
+Config foundation merged to `spec/cached` in merge commit `6522fd5` ("merge: ticket 02 — config foundation"). All checklist items done TDD-first (9 commits on `ticket/02-config-foundation`); `go build`/`go vet`/`go test -race` green at the merge. Key facts for later tickets: unshipped sections (`cache`, `admin`, `autoindex`, `rules`) are captured as raw `yaml.Node`s — typed structs replace them per ticket; `config.ParseSize` is exported for size matchers; yaml v4 gotchas (line-prefixed decoder errors, `LoadErrors` not `TypeError`, empty file → `EOF`) recorded in `## Comments` above.
