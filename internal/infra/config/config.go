@@ -132,6 +132,7 @@ func Load(path string, cli CLI) (*Config, error) {
 type fileConfig struct {
 	Server serverFile `yaml:"server"`
 	HTTP   httpFile   `yaml:"http"`
+	Log    logFile    `yaml:"log"`
 }
 
 type serverFile struct {
@@ -180,6 +181,12 @@ func describeNode(node *yaml.Node) string {
 	default:
 		return fmt.Sprintf("node of kind %d", node.Kind)
 	}
+}
+
+// logFile mirrors the YAML `log` section.
+type logFile struct {
+	Level  string `yaml:"level"`
+	Format string `yaml:"format"`
 }
 
 // readFileConfig decodes one strict YAML document into out. The path is
@@ -254,7 +261,36 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		}
 		cfg.HTTP.MaxHeaderBytes = int(n)
 	}
+
+	cfg.Log.Level = pick(cli.LogLevel, file.Log.Level, DefaultLogLevel)
+	cfg.Log.Format = pick(cli.LogFormat, file.Log.Format, DefaultLogFormat)
+	if err := validateLogLevel("log.level", cfg.Log.Level); err != nil {
+		return nil, err
+	}
+	if err := validateLogFormat("log.format", cfg.Log.Format); err != nil {
+		return nil, err
+	}
 	return cfg, validate(cfg)
+}
+
+// validateLogLevel and validateLogFormat mirror what logging.New enforces
+// at logger construction, so --check-config rejects bad values early.
+func validateLogLevel(key, level string) error {
+	switch strings.ToLower(level) {
+	case "debug", "info", "warn", "error":
+		return nil
+	default:
+		return fmt.Errorf("%s: invalid log level %q (want debug, info, warn, or error)", key, level)
+	}
+}
+
+func validateLogFormat(key, format string) error {
+	switch strings.ToLower(format) {
+	case "json", "console":
+		return nil
+	default:
+		return fmt.Errorf("%s: invalid log format %q (want json or console)", key, format)
+	}
 }
 
 // applyDuration parses one Go duration string onto dst when set. Zero is

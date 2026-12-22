@@ -299,6 +299,70 @@ func TestLoadHTTPSectionPartialFillsDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadLogSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, "log:\n  level: debug\n  format: console\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Log.Level != "debug" {
+		t.Errorf("level = %q, want debug", cfg.Log.Level)
+	}
+	if cfg.Log.Format != "console" {
+		t.Errorf("format = %q, want console", cfg.Log.Format)
+	}
+}
+
+func TestLoadLogLevelFlagBeatsYAML(t *testing.T) {
+	path := writeConfig(t, "log:\n  level: warn\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", LogLevel: "error"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Log.Level != "error" {
+		t.Errorf("level = %q, want the flag value", cfg.Log.Level)
+	}
+}
+
+func TestLoadInvalidLogValuesFailWithKeyNames(t *testing.T) {
+	tests := []struct {
+		body string
+		want string
+	}{
+		{
+			"log:\n  level: loud\n",
+			`log.level: invalid log level "loud" (want debug, info, warn, or error)`,
+		},
+		{
+			"log:\n  format: xml\n",
+			`log.format: invalid log format "xml" (want json or console)`,
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
+	}
+}
+
+func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{Root: "/srv/mirror", LogLevel: "loud"})
+	if err == nil {
+		t.Fatal("Load with --log-level loud succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `invalid log level "loud"`) {
+		t.Errorf("error = %q, want naming the flag's bad value", err)
+	}
+}
+
 func TestLoadMalformedHTTPValuesFailWithKeyNames(t *testing.T) {
 	tests := []struct {
 		body string
