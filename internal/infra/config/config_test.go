@@ -50,6 +50,11 @@ func wantDefaults() Config {
 			ShutdownTimeout: 30 * time.Second,
 		},
 		Log: Log{Level: "info", Format: "json"},
+		Cache: Cache{
+			MaxSize:      1 << 30,
+			MaxEntrySize: 1 << 30,
+			Shards:       32,
+		},
 	}
 }
 
@@ -364,9 +369,11 @@ func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
 }
 
 func TestLoadAcceptsUnshippedSections(t *testing.T) {
-	// cache, admin, autoindex, and rules belong to later feature slices.
-	// Their keys must not break loading: the full key sets arrive with those
-	// slices, so existing operator files keep working as each one ships.
+	// admin, autoindex, and rules belong to later feature slices, and the
+	// cache section keeps tolerating keys owned by later cache slices
+	// (admission_weight is ticket 04's). Their keys must not break loading:
+	// the full key sets arrive with those slices, so existing operator
+	// files keep working as each one ships.
 	path := writeConfig(t, `
 server:
   root: /srv/mirror
@@ -395,6 +402,9 @@ rules:
 	if cfg.Cache.MaxSize != 40<<30 {
 		t.Errorf("cache max size = %d, want 40GiB", cfg.Cache.MaxSize)
 	}
+	if cfg.Cache.Shards != 64 {
+		t.Errorf("cache shards = %d, want 64", cfg.Cache.Shards)
+	}
 }
 
 func TestCacheSizeFlagBeatsYAMLKey(t *testing.T) {
@@ -409,9 +419,104 @@ func TestCacheSizeFlagBeatsYAMLKey(t *testing.T) {
 	}
 }
 
+func TestLoadCacheSection(t *testing.T) {
+	// The cache-core slice (ticket 03) owns these three keys: they parse
+	// with real semantics (defaults under them, honest errors against
+	// them) instead of the earlier parsed-but-unconsumed plumbing.
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  max_entry_size: 256MiB
+  shards: 64
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.MaxSize != 40<<30 {
+		t.Errorf("cache max size = %d, want 40GiB", cfg.Cache.MaxSize)
+	}
+	if cfg.Cache.MaxEntrySize != 256<<20 {
+		t.Errorf("cache max entry size = %d, want 256MiB", cfg.Cache.MaxEntrySize)
+	}
+	if cfg.Cache.Shards != 64 {
+		t.Errorf("cache shards = %d, want 64", cfg.Cache.Shards)
+	}
+}
+
+func TestLoadCacheDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""), CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.MaxSize != 1<<30 {
+		t.Errorf("cache max size = %d, want the 1GiB testing default", cfg.Cache.MaxSize)
+	}
+	if cfg.Cache.MaxEntrySize != 1<<30 {
+		t.Errorf("cache max entry size = %d, want the 1GiB default", cfg.Cache.MaxEntrySize)
+	}
+	if cfg.Cache.Shards != 32 {
+		t.Errorf("cache shards = %d, want 32", cfg.Cache.Shards)
+	}
+}
+
+func TestLoadInvalidCacheValuesFailWithKeyNames(t *testing.T) {
+	tests := []struct {
+		body string
+		want string
+	}{
+		{
+			"cache:\n  max_entry_size: bogus\n",
+			`cache.max_entry_size: invalid size "bogus"`,
+		},
+		{
+			// A zero cap or cutoff can never hold an entry; fail fast
+			// instead of silently serving an all-BYPASS service.
+			"cache:\n  max_size: 0\n",
+			`cache.max_size: must be positive (got "0")`,
+		},
+		{
+			"cache:\n  max_entry_size: 0\n",
+			`cache.max_entry_size: must be positive (got "0")`,
+		},
+		{
+			"cache:\n  shards: many\n",
+			`cache.shards: invalid shard count "many"`,
+		},
+		{
+			"cache:\n  shards: 0\n",
+			"cache.shards: invalid shard count \"0\"",
+		},
+		{
+			"cache:\n  shards: 4097\n",
+			"cache.shards: invalid shard count \"4097\"",
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
+	}
+}
+
+func TestCacheSizeFlagRejectsZero(t *testing.T) {
+	_, err := Load("", CLI{Root: "/srv/mirror", CacheSize: "0"})
+	if err == nil {
+		t.Fatal("Load with --cache-size 0 succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "--cache-size: must be positive") {
+		t.Errorf("error = %q, want naming --cache-size", err)
+	}
+}
+
 func TestCacheSizePlumbingRejectsBadValues(t *testing.T) {
-	// The flag and the YAML key are parsed-but-unconsumed until the cache
-	// slice (ticket 03) gives them semantics — but parsing stays honest.
+	// The flag and the YAML key carry real semantics since ticket 03 —
+	// and parsing stays honest.
 	_, err := Load(writeConfig(t, "cache:\n  max_size: bogus\n"), CLI{Root: "/srv/mirror"})
 	if err == nil {
 		t.Fatal("Load with cache.max_size: bogus succeeded, want error")

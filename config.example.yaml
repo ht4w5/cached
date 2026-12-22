@@ -31,6 +31,20 @@ log:
   level: info                   # debug | info | warn | error
   format: json                  # console for interactive use
 
-# Later feature slices add their own sections to this schema (cache,
-# admin, autoindex, rules). Keys for those sections are already accepted
-# in this file; their semantics arrive with the slices that own them.
+# The in-memory cache (ticket 03): repeat downloads are answered from
+# RAM with Cached-Status: HIT, under a hard byte cap that no file size
+# and no concurrency can exceed.
+cache:
+  max_size: 1GiB                # HARD CAP on accounted+reserved bytes; never overridable.
+                                # 1GiB is the testing default; production raises it
+                                # (quota 32–48GiB, with GOMEMLIMIT above it).
+  max_entry_size: 1GiB          # admission cutoff: larger origin files stream (BYPASS)
+                                # and are never stored
+  shards: 32                    # fixed partition count; per-shard quota = max_size/shards
+  # Later cache slices add their own keys here (retention, fill modes,
+  # freshness, sweeps). Those keys are accepted but inactive until their
+  # slices ship.
+
+# Later feature slices add their own sections to this schema (admin,
+# autoindex, rules). Keys for those sections are already accepted in this
+# file; their semantics arrive with the slices that own them.
