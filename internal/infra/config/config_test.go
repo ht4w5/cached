@@ -62,6 +62,7 @@ func wantDefaults() Config {
 			ProtectedRatio:  memorycache.DefaultProtectedRatio,
 			SketchWidthBits: memorycache.DefaultSketchWidthBits,
 			AdmissionWeight: domain.WeightHybrid,
+			RevalidateTTL:   0, // 0s: every hit revalidates against the origin
 		},
 	}
 }
@@ -468,6 +469,23 @@ func TestLoadCacheDefaults(t *testing.T) {
 	if cfg.Cache.Shards != 32 {
 		t.Errorf("cache shards = %d, want 32", cfg.Cache.Shards)
 	}
+	if cfg.Cache.RevalidateTTL != 0 {
+		t.Errorf("cache revalidate ttl = %v, want the 0s default (revalidate every hit)", cfg.Cache.RevalidateTTL)
+	}
+}
+
+func TestLoadCacheRevalidateTTL(t *testing.T) {
+	// The freshness slice owns cache.revalidate_ttl: a typed duration
+	// window, no longer a tolerated-but-ignored later-slice key.
+	path := writeConfig(t, "cache:\n  revalidate_ttl: 5s\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.RevalidateTTL != 5*time.Second {
+		t.Errorf("cache revalidate ttl = %v, want the file's 5s", cfg.Cache.RevalidateTTL)
+	}
 }
 
 func TestLoadCacheRetentionKeys(t *testing.T) {
@@ -583,6 +601,16 @@ func TestLoadInvalidCacheValuesFailWithKeyNames(t *testing.T) {
 		{
 			"cache:\n  admission_weight: tonnes\n",
 			`cache.admission_weight: invalid weight "tonnes"`,
+		},
+		{
+			"cache:\n  revalidate_ttl: soon\n",
+			"cache.revalidate_ttl: invalid duration \"soon\"",
+		},
+		{
+			// A negative window would never expire; fail fast like the
+			// other duration keys.
+			"cache:\n  revalidate_ttl: -1s\n",
+			"cache.revalidate_ttl: must not be negative (got \"-1s\")",
 		},
 	}
 	for _, tt := range tests {

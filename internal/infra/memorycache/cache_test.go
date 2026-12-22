@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -368,6 +369,121 @@ func TestRecordAccumulatesDecisionAndEntryStats(t *testing.T) {
 	}
 	if st.BytesServedFromDisk != 4000 {
 		t.Errorf("bytes served from disk = %d, want 4000", st.BytesServedFromDisk)
+	}
+}
+
+func TestRecordStaleCountsItsOwnDecision(t *testing.T) {
+	// STALE is its own decision value (ticket 05): a re-filled
+	// response counts in its own counter, never inside hits or misses,
+	// and its bytes were served from RAM like a MISS.
+	cache := newCache(t, 1<<20, 1)
+
+	cache.RecordStale(500)
+	cache.RecordStale(100) // a later range request on the re-filled entry
+
+	st := cache.Stats()
+	if st.Stales != 2 {
+		t.Errorf("stales = %d, want 2", st.Stales)
+	}
+	if st.Hits != 0 || st.Misses != 0 || st.Bypasses != 0 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 0/0/0 (STALE is separate)",
+			st.Hits, st.Misses, st.Bypasses)
+	}
+	if st.BytesServedFromCache != 600 {
+		t.Errorf("bytes served from cache = %d, want 600 (both STALE responses served from RAM)",
+			st.BytesServedFromCache)
+	}
+	if st.BytesServedFromDisk != 0 {
+		t.Errorf("bytes served from disk = %d, want 0", st.BytesServedFromDisk)
+	}
+}
+
+func TestEvictRemovesEntryAndReleasesBytes(t *testing.T) {
+	// Freshness invalidates a changed entry via Evict: the entry is
+	// gone, its bytes are released — and it is not counted as a
+	// pressure eviction, so the eviction counter stays a retention
+	// signal (a repo sync that revalidates everything must not look
+	// like memory pressure).
+	const key = "dists/Release"
+	cache := newCache(t, 1<<20, 4)
+	entry, stored, err := cacheFill(t, cache, key, 500)
+	if err != nil || !stored {
+		t.Fatalf("fill: stored=%t err=%v", stored, err)
+	}
+
+	if ok := cache.Evict("no-such-key"); ok {
+		t.Error("Evict of an absent key = true, want false")
+	}
+	if ok := cache.Evict(key); !ok {
+		t.Fatal("Evict of a stored key = false, want true")
+	}
+	if _, hit := cache.Lookup(key); hit {
+		t.Error("Lookup after Evict: hit, want miss")
+	}
+
+	st := cache.Stats()
+	if st.Entries != 0 || st.AccountedBytes != 0 {
+		t.Errorf("after Evict entries=%d accounted=%d, want 0/0 (the entry's bytes are released)",
+			st.Entries, st.AccountedBytes)
+	}
+	if st.Evictions != 0 {
+		t.Errorf("evictions = %d, want 0 (an invalidation is not a pressure eviction)", st.Evictions)
+	}
+	if entry.Hits() != 0 {
+		t.Errorf("evicted entry hits = %d, want its recorded past untouched", entry.Hits())
+	}
+}
+
+func TestConcurrentEvictAndFillStayExact(t *testing.T) {
+	// Revalidation invalidation (Evict, from a hit that saw the origin
+	// change) races concurrent fills of the same key (misses and
+	// refills). Whatever the interleaving, accounting must stay exact
+	// once the dust settles: no leaked reservation, zero drift against
+	// a recomputation from the entries actually stored.
+	const (
+		cap    = 8192
+		shards = 4
+		rounds = 200
+	)
+	cache := newCache(t, cap, shards)
+	keys := []string{"repomd.xml", "Release", "Packages.xz", "file.iso"}
+	content := strings.Repeat("x", 100)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				key := keys[(w+i)%len(keys)]
+				switch i % 3 {
+				case 0:
+					_, _, _ = cache.Fill(key, newFakeFile(content))
+				case 1:
+					cache.Evict(key)
+				case 2:
+					cache.Lookup(key)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	st := cache.Stats()
+	if st.ReservedBytes != 0 {
+		t.Errorf("reserved bytes = %d, want 0 (no fill was in flight at the end)", st.ReservedBytes)
+	}
+	if st.AccountedBytes+st.ReservedBytes > cap {
+		t.Errorf("accounted+reserved = %d exceeds the cap %d", st.AccountedBytes+st.ReservedBytes, cap)
+	}
+	var wantAccounted int64
+	for _, key := range keys {
+		if e, ok := cache.Lookup(key); ok {
+			wantAccounted += accountedBytes(key, int64(len(e.Bytes)))
+		}
+	}
+	if st.AccountedBytes != wantAccounted {
+		t.Errorf("accounted bytes = %d, want the recomputed %d (zero drift)", st.AccountedBytes, wantAccounted)
 	}
 }
 

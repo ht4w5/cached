@@ -54,6 +54,12 @@ const (
 	DefaultCacheMaxEntrySize = 1 << 30
 	// DefaultCacheShards partitions the cache; per-shard quota = cap/shards.
 	DefaultCacheShards = 32
+
+	// DefaultCacheRevalidateTTL is the freshness-window default: zero
+	// means every hit revalidates against the origin (a cheap stat);
+	// a positive window batches the stats for very high QPS at the cost
+	// of bounded staleness (the freshness slice, ticket 05).
+	DefaultCacheRevalidateTTL time.Duration = 0
 )
 
 // MaxCacheShards bounds cache.shards: shards are cheap but not free
@@ -118,9 +124,10 @@ type Log struct {
 }
 
 // Cache mirrors the YAML `cache` section: the hard cap, the admission
-// cutoff, the shard count (ticket 03), and the retention knobs of the
-// W-TinyLFU policy (ticket 04, ADR-0001). Later cache keys (fill modes,
-// freshness, sweeps) extend this struct with their slices.
+// cutoff, the shard count (ticket 03), the retention knobs of the
+// W-TinyLFU policy (ticket 04, ADR-0001), and the freshness window
+// (ticket 05). Later cache keys (fill modes, sweeps) extend this
+// struct with their slices.
 type Cache struct {
 	// MaxSize is the hard memory cap in accounted+reserved bytes,
 	// resolved from --cache-size / cache.max_size. Never overridable by
@@ -149,6 +156,12 @@ type Cache struct {
 
 	// AdmissionWeight selects the sketch increment per access.
 	AdmissionWeight domain.AdmissionWeight
+
+	// RevalidateTTL is the freshness window in which one entry's last
+	// validation (fill or revalidation) is trusted without an origin
+	// stat. Zero (the default) revalidates every hit; a positive
+	// window batches the stats at the cost of bounded staleness.
+	RevalidateTTL time.Duration
 }
 
 // Load resolves the effective configuration. A non-empty path must name
@@ -245,15 +258,17 @@ func describeNode(node *yaml.Node) string {
 }
 
 // cacheFile mirrors the YAML `cache` section. The keys shipped by the
-// cache-core and retention slices (03, 04) are strict-parsed with
-// key-named errors; keys owned by later cache slices land in the
+// cache-core, retention, and freshness slices (03, 04, 05) are
+// strict-parsed with key-named errors; keys owned by later cache
+// slices land in the
 // inline map and are ignored until their slices type them, so operator
 // files written against the full planned schema keep loading as each
 // slice ships.
 type cacheFile struct {
-	MaxSize      scalar `yaml:"max_size"`
-	MaxEntrySize scalar `yaml:"max_entry_size"`
-	Shards       scalar `yaml:"shards"`
+	MaxSize       scalar `yaml:"max_size"`
+	MaxEntrySize  scalar `yaml:"max_entry_size"`
+	Shards        scalar `yaml:"shards"`
+	RevalidateTTL scalar `yaml:"revalidate_ttl"`
 
 	// Retention (ticket 04).
 	WindowRatio     scalar `yaml:"window_ratio"`
@@ -261,8 +276,8 @@ type cacheFile struct {
 	SketchWidthBits scalar `yaml:"sketch_width_bits"`
 	AdmissionWeight string `yaml:"admission_weight"`
 
-	// Later holds every unrecognized cache key (sync_fill_max,
-	// revalidate_ttl, ...), raw and unused for now.
+	// Later holds every unrecognized cache key (sync_fill_max, ...),
+	// raw and unused for now.
 	Later map[string]any `yaml:",inline"`
 }
 
@@ -354,9 +369,9 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, err
 	}
 
-	// cache: the hard cap, the admission cutoff, the shard count, and
-	// the retention knobs (ADR-0001). Defaults sit under the file;
-	// --cache-size wins over both.
+	// cache: the hard cap, the admission cutoff, the shard count, the
+	// retention knobs (ADR-0001), and the freshness window. Defaults
+	// sit under the file; --cache-size wins over both.
 	cfg.Cache = Cache{
 		MaxSize:      DefaultCacheMaxSize,
 		MaxEntrySize: DefaultCacheMaxEntrySize,
@@ -366,6 +381,7 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		ProtectedRatio:  memorycache.DefaultProtectedRatio,
 		SketchWidthBits: memorycache.DefaultSketchWidthBits,
 		AdmissionWeight: domain.WeightHybrid,
+		RevalidateTTL:   DefaultCacheRevalidateTTL,
 	}
 	if file.Cache.MaxSize != "" {
 		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
@@ -421,6 +437,9 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, fmt.Errorf("cache.admission_weight: invalid weight %q (want requests, bytes, or hybrid)",
 				file.Cache.AdmissionWeight)
 		}
+	}
+	if err := applyDuration("cache.revalidate_ttl", file.Cache.RevalidateTTL, &cfg.Cache.RevalidateTTL); err != nil {
+		return nil, err
 	}
 	if cli.CacheSize != "" { // the flag wins over the file and the default
 		n, err := parseCacheSize("--cache-size", cli.CacheSize)

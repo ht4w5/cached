@@ -136,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	srv := httpapi.New(
-		httpapi.NewHandler(app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize)),
+		httpapi.NewHandler(app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.RevalidateTTL)),
 		httpapi.Options{
 			ListenAddr:     cfg.Server.Listen,
 			UnixSocketMode: cfg.Server.UnixSocketMode,

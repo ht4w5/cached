@@ -247,6 +247,76 @@ func TestRepeatDownloadsAreServedFromRam(t *testing.T) {
 	}
 }
 
+func TestRepoSyncServesStaleFreshBytes(t *testing.T) {
+	// End to end through the real wiring — flags -> config -> cache ->
+	// handler -> revalidation: after a repo sync mutates a cached file
+	// in place, the next download answers STALE with the fresh bytes
+	// and the one after that is a HIT (the freshness slice's headline
+	// behavior, observed at the process boundary).
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-r", repo, "-l", "unix:" + sock, "--cache-size", "1MiB"}, &stdout, &stderr)
+	}()
+
+	client := unixSocketClient(sock)
+	waitForServer(t, client, "http://cached/file.txt") // the filling request
+
+	// The sync: same path, different bytes and mtime.
+	synced := "after the sync: different bytes, different length"
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte(synced), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newMod := time.Now().Add(time.Hour).UTC()
+	if err := os.Chtimes(filepath.Join(repo, "file.txt"), newMod, newMod); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := client.Get("http://cached/file.txt")
+	if err != nil {
+		t.Fatalf("GET after sync: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET after sync: status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Errorf("GET after sync Cached-Status = %q, want STALE", got)
+	}
+	if string(body) != synced {
+		t.Error("GET after sync served bytes that are not the fresh origin content")
+	}
+
+	resp, err = client.Get("http://cached/file.txt")
+	if err != nil {
+		t.Fatalf("GET after STALE: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Errorf("GET after STALE Cached-Status = %q, want HIT", got)
+	}
+	if string(body) != synced {
+		t.Error("GET after STALE served bytes that are not the fresh origin content")
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel")
+	}
+}
+
 // writeMainConfig writes a YAML config file and returns its path.
 func writeMainConfig(t *testing.T, body string) string {
 	t.Helper()

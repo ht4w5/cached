@@ -29,8 +29,15 @@ type Entry struct {
 	// ETag is the strong validator computed at admission.
 	ETag string
 
+	// validatedAt is the last time the entry's bytes were confirmed
+	// against the origin: at admission (the bytes were just read) and
+	// on every successful revalidation. It is access bookkeeping like
+	// hits and bytesServed — the entry's content and identity stay
+	// immutable after admission.
+
 	hits        atomic.Int64
 	bytesServed atomic.Int64
+	validatedAt atomic.Int64 // unix nanos of the last origin validation
 }
 
 // RecordHit records one completed HIT response served from this entry:
@@ -47,6 +54,16 @@ func (e *Entry) Hits() int64 { return e.hits.Load() }
 
 // BytesServed returns the body bytes delivered from this entry.
 func (e *Entry) BytesServed() int64 { return e.bytesServed.Load() }
+
+// MarkValidated records at as the last time the entry's bytes were
+// confirmed against the origin — admission, or a revalidation stat
+// whose size and mtime matched. The revalidation window (ticket 05)
+// trusts this timestamp to skip origin stats on hot paths.
+func (e *Entry) MarkValidated(at time.Time) { e.validatedAt.Store(at.UnixNano()) }
+
+// ValidatedAt returns the last validation time; the Unix epoch means
+// never validated (a positive window always revalidates first).
+func (e *Entry) ValidatedAt() time.Time { return time.Unix(0, e.validatedAt.Load()) }
 
 // ETag returns the strong validator for one origin state: hexadecimal
 // mtime and size, the format clients saw before the cache existed.

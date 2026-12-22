@@ -55,9 +55,11 @@ cache:
                                 # hybrid = 1 + log2(size/64KiB): hot large entries rank
                                 # above their request count (default, pending production
                                 # data); bytes ranks purely by traffic
-  # Later cache slices add their own keys here (fill modes, freshness,
-  # sweeps). Those keys are accepted but inactive until their slices
-  # ship.
+  revalidate_ttl: 0s            # freshness window (ticket 05): 0 = every hit revalidates with a
+                                # cheap origin stat (size+mtime); positive (e.g. 5s) batches the
+                                # stats for very high QPS at the cost of bounded staleness
+  # Later cache slices add their own keys here (fill modes, sweeps).
+  # Those keys are accepted but inactive until their slices ship.
 
 # Later feature slices add their own sections to this schema (admin,
 # autoindex, rules). Keys for those sections are already accepted in this

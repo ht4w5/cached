@@ -1,11 +1,13 @@
 package domain
 
 // Decision values for the Cached-Status response header, exactly as the
-// GLOSSARY fixes them. STALE arrives with the freshness slice.
+// GLOSSARY fixes them: HIT, MISS, BYPASS, and (since the freshness
+// slice) STALE.
 const (
 	DecisionHit    Decision = "HIT"    // served from cache without touching the origin
 	DecisionMiss   Decision = "MISS"   // was uncached; this request filled it
 	DecisionBypass Decision = "BYPASS" // streamed from origin, not cached this request
+	DecisionStale  Decision = "STALE"  // was cached; revalidation found the origin changed; this request re-filled and served fresh bytes
 )
 
 // Decision is how one response was produced.
@@ -16,13 +18,15 @@ type Decision string
 // cap. The retention slice (04) and the admin/metrics slice (09) read it
 // for their work.
 type Stats struct {
-	// Serving decisions, one per completed response.
+	// Serving decisions, one per completed response. STALE is its own
+	// value: a revalidation mismatch that this request re-filled.
 	Hits     int64
 	Misses   int64
 	Bypasses int64
+	Stales   int64
 
-	// Body bytes delivered from RAM (HIT and MISS responses) and from
-	// the origin disk (BYPASS responses).
+	// Body bytes delivered from RAM (HIT, MISS, and STALE responses)
+	// and from the origin disk (BYPASS responses).
 	BytesServedFromCache int64
 	BytesServedFromDisk  int64
 
@@ -72,6 +76,18 @@ type Cache interface {
 	// RecordBypass counts one completed BYPASS response of bodyBytes
 	// streamed from the origin.
 	RecordBypass(bodyBytes int64)
+
+	// RecordStale counts one completed STALE response of bodyBytes:
+	// revalidation found the origin changed and this request re-filled
+	// (GLOSSARY: STALE — a STALE response never serves old content).
+	RecordStale(bodyBytes int64)
+
+	// Evict removes the entry stored under key, reporting whether one
+	// was present. Freshness invalidates a changed entry this way
+	// (revalidate mismatch); the admin API reuses it for forced
+	// evictions. An invalidation is not a pressure eviction and does
+	// not count as one.
+	Evict(key string) bool
 
 	// Stats snapshots the counters.
 	Stats() Stats
