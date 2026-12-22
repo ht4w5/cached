@@ -23,6 +23,11 @@ type Server interface {
 	// Shutdown stops accepting and drains active transfers until ctx
 	// expires, then force-closes what remains.
 	Shutdown(ctx context.Context) error
+
+	// Close immediately stops the listener and all active connections:
+	// rollback when a later listener in a group fails to start
+	// (MultiServer), or teardown after a fatal serve error.
+	Close() error
 }
 
 // RunOptions tunes the lifecycle.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type fakeServer struct {
 	shutdownCalls chan context.Context // one per Shutdown call
 	shutdownLive  chan bool            // ctx liveness observed inside the drain
 	shutdownErr   error
+
+	closeCount atomic.Int64 // one per Close call (rollback observation)
 }
 
 func newFakeServer() *fakeServer {
@@ -54,6 +57,13 @@ func (f *fakeServer) Shutdown(ctx context.Context) error {
 	f.shutdownLive <- ctx.Err() == nil
 	close(f.serveBlock)
 	return f.shutdownErr
+}
+
+// Close immediately stops the fake, counting the call so group-lifecycle
+// rollback (MultiServer) is observable.
+func (f *fakeServer) Close() error {
+	f.closeCount.Add(1)
+	return nil
 }
 
 func testLogger() (zerolog.Logger, *bytes.Buffer) {
