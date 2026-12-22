@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 const (
 	fileSize = 1000
 	fileMod  = 1_704_163_450 // 2024-01-02T03:04:05Z, set via Chtimes below
+	bigSize  = 256 << 10     // above the sync-fill cutoff in the tests
 )
 
 func fileModTime() time.Time { return time.Unix(fileMod, 0).UTC() }
@@ -34,9 +36,25 @@ func wantLastModified() string { return fileModTime().Format(http.TimeFormat) }
 
 func fileContent() string { return strings.Repeat("0123456789", fileSize/10) }
 
+func bigContent() string { return strings.Repeat("bigfile!", bigSize/8) }
+
+// pollUntil retries cond every millisecond until it holds or the
+// deadline passes, failing the test with msg.
+func pollUntil(t *testing.T, deadline time.Duration, msg string, cond func() bool) {
+	t.Helper()
+	end := time.Now().Add(deadline)
+	for !cond() {
+		if time.Now().After(end) {
+			t.Fatalf("%s (waited %v)", msg, deadline)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // newFixtureRepo creates a repository tree:
 //
 //	file.txt            1000 bytes, fixed mtime 2024-01-02T03:04:05Z
+//	big.bin             256KiB, above the sync-fill cutoff in tests
 //	file.bin            binary content
 //	sub/nested.txt      nested file
 //	alias -> file.bin    in-root symlink
@@ -51,6 +69,7 @@ func newFixtureRepo(t *testing.T) string {
 		}
 	}
 	write("file.txt", fileContent())
+	write("big.bin", bigContent())
 	write("file.bin", "\x00binary\x1fcontent")
 	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
 		t.Fatal(err)
@@ -156,25 +175,28 @@ func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countin
 
 // gatedSource stages origin reads that must not finish until the test
 // releases them: the first Read of every handle on the scripted name
-// delivers one byte (so a response starts streaming immediately), and
+// delivers firstN bytes (0 = a full chunk, like a real file read, which
+// is what makes a streaming response actually flush its headers), and
 // every later Read blocks until the gate closes. Stat passes through
 // but is counted — the coalescing tests wait for "every request has
 // passed the miss decision", and a buffered count of started first
 // reads gives the async tests "every request is streaming".
 type gatedSource struct {
 	domain.FileSource
-	name  string
-	stats atomic.Int64
+	name   string
+	firstN int
+	stats  atomic.Int64
 
 	gate    chan struct{}
 	release sync.Once
 	started chan struct{}
 }
 
-func newGatedSource(src domain.FileSource, name string) *gatedSource {
+func newGatedSource(src domain.FileSource, name string, firstN int) *gatedSource {
 	return &gatedSource{
 		FileSource: src,
 		name:       name,
+		firstN:     firstN,
 		gate:       make(chan struct{}),
 		started:    make(chan struct{}, 32),
 	}
@@ -217,7 +239,11 @@ type gatedFile struct {
 func (f *gatedFile) Read(p []byte) (int, error) {
 	if !f.sent && len(p) > 0 {
 		f.sent = true
-		n, err := f.File.Read(p[:1])
+		q := p
+		if f.g.firstN > 0 && len(p) > f.g.firstN {
+			q = p[:f.g.firstN]
+		}
+		n, err := f.File.Read(q)
 		if n > 0 {
 			f.g.noteStarted()
 		}
@@ -228,8 +254,9 @@ func (f *gatedFile) Read(p []byte) (int, error) {
 }
 
 // newGatedServer is newCachedServerFS with one fixture file's reads
-// gated: they deliver one byte and then block until releaseGate.
-func newGatedServer(t *testing.T, o cacheOptions, name string) (*httptest.Server, *countingSource, *memorycache.Cache, *app.FileServer, *gatedSource) {
+// gated: the first read of each handle delivers firstN bytes (0 = a
+// full chunk), and every later read blocks until releaseGate.
+func newGatedServer(t *testing.T, o cacheOptions, name string, firstN int) (*httptest.Server, *countingSource, *memorycache.Cache, *app.FileServer, *gatedSource) {
 	t.Helper()
 	if o.syncFillMax == 0 {
 		o.syncFillMax = 1 << 30
@@ -240,7 +267,7 @@ func newGatedServer(t *testing.T, o cacheOptions, name string) (*httptest.Server
 	}
 	t.Cleanup(func() { origin.Close() })
 	src := &countingSource{FileSource: origin}
-	gate := newGatedSource(src, name)
+	gate := newGatedSource(src, name, firstN)
 	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: o.shards})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
@@ -662,7 +689,7 @@ func TestConcurrentSyncMissesShareOneFill(t *testing.T) {
 		maxEntrySize: 1 << 30,
 		syncFillMax:  1 << 20, // file.txt is sync territory
 		shards:       32,
-	}, "file.txt")
+	}, "file.txt", 1) // hold the fill open after one byte
 
 	type result struct {
 		status string
@@ -729,6 +756,95 @@ func TestConcurrentSyncMissesShareOneFill(t *testing.T) {
 	}
 	if st.BytesServedFromCache != n*fileSize {
 		t.Errorf("bytes served from cache = %d, want %d", st.BytesServedFromCache, n*fileSize)
+	}
+}
+
+func TestLargeMissStreamsBypassAndFillsInBackground(t *testing.T) {
+	// Above the sync-fill cutoff a miss must not wait for the fill: the
+	// response streams (BYPASS) off its own origin handle while one
+	// background loader fills the entry; the next GET hits RAM. The
+	// gated origin pins the ordering — a byte is delivered while the
+	// fill is still in flight (reservation held, nothing committed), so
+	// first-byte latency is the file open, not the full read.
+	srv, src, cache, _, gate := newGatedServer(t, cacheOptions{
+		cap:          32 << 20, // per-shard quota 1MiB: big.bin fits
+		maxEntrySize: 1 << 30,
+		syncFillMax:  4096, // big.bin is async territory
+		shards:       32,
+	}, "big.bin", 0) // full first chunk, so the response flushes
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+
+	resp, err := client.Get(srv.URL + "/big.bin")
+	if err != nil {
+		t.Fatalf("GET large miss: %v", err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+		t.Errorf("large miss Cached-Status = %q, want BYPASS", got)
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.FormatInt(bigSize, 10) {
+		t.Errorf("large miss Content-Length = %q, want %d", got, bigSize)
+	}
+
+	var first [1]byte
+	if _, err := io.ReadFull(resp.Body, first[:]); err != nil {
+		t.Fatalf("read first byte: %v", err)
+	}
+	want := bigContent()
+	if first[0] != want[0] {
+		t.Errorf("first byte = %q, want %q", first[0], want[0])
+	}
+	// The response is streaming while the fill has not committed — that
+	// is the whole async contract.
+	if st := cache.Stats(); st.Entries != 0 {
+		t.Fatalf("entry committed before the response streamed (entries=%d)", st.Entries)
+	}
+	pollUntil(t, 5*time.Second, "background fill did not start", func() bool {
+		return cache.Stats().ReservedBytes == accountedFor("big.bin", bigSize)
+	})
+
+	// Nobody waits for the loader: the rest of the body arrives as the
+	// gate opens, and the loader commits behind it.
+	gate.releaseGate()
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read rest of body: %v", err)
+	}
+	if string(rest) != want[1:] {
+		t.Error("large miss body differs from the origin bytes")
+	}
+	pollUntil(t, 5*time.Second, "background fill did not complete", func() bool {
+		return cache.Stats().Entries == 1
+	})
+
+	// Subsequent requests hit RAM.
+	opensAfterBypass := src.opens.Load()
+	resp2, err := client.Get(srv.URL + "/big.bin")
+	if err != nil {
+		t.Fatalf("GET after background fill: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if got := resp2.Header.Get("Cached-Status"); got != "HIT" {
+		t.Errorf("GET after background fill Cached-Status = %q, want HIT", got)
+	}
+	if string(body2) != want {
+		t.Error("HIT body differs from the origin bytes")
+	}
+	if got := src.opens.Load(); got != opensAfterBypass {
+		t.Errorf("origin opens on HIT = %d more, want 0", got-opensAfterBypass)
+	}
+
+	st := cache.Stats()
+	if st.SyncFills != 0 || st.AsyncFills != 1 {
+		t.Errorf("fills sync/async = %d/%d, want 0/1", st.SyncFills, st.AsyncFills)
+	}
+	if st.Hits != 1 || st.Misses != 0 || st.Bypasses != 1 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 1/0/1", st.Hits, st.Misses, st.Bypasses)
+	}
+	if st.BytesServedFromDisk != bigSize || st.BytesServedFromCache != bigSize {
+		t.Errorf("bytes disk/cache = %d/%d, want %d/%d", st.BytesServedFromDisk, st.BytesServedFromCache, bigSize, bigSize)
 	}
 }
 

@@ -114,11 +114,17 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 		return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
 	}
 
-	// Over the admission cutoff: stream, never store.
+	// Over the admission cutoff: stream, never store. Below it, the
+	// fill mode follows the sync-fill cutoff: small misses fill while
+	// the request waits; large ones stream immediately while one
+	// background loader fills (GLOSSARY: Fill, Loader).
 	if st.Size > s.maxEntrySize {
 		return s.streamOrigin(name, urlPath)
 	}
-	return s.fillSync(name, urlPath)
+	if st.Size <= s.syncFillMax {
+		return s.fillSync(name, urlPath)
+	}
+	return s.fillAsync(name, urlPath)
 }
 
 // streamOrigin streams the origin file (BYPASS, the ticket-01 origin

@@ -111,6 +111,41 @@ func (s *FileServer) fillSync(name, urlPath string) (ServeFile, error) {
 	return s.streamOrigin(name, urlPath)
 }
 
+// fillAsync answers a large miss immediately: the caller streams its
+// own origin copy (BYPASS — first byte ≈ the file open) while at most
+// one background loader per key fills the entry; a subsequent request
+// hits RAM. A refused reservation silently drops the fill — the client
+// already got its streamed copy (ADR-0002).
+func (s *FileServer) fillAsync(name, urlPath string) (ServeFile, error) {
+	s.spawnLoader(name)
+	return s.streamOrigin(name, urlPath)
+}
+
+// spawnLoader starts one background loader for name; concurrent misses
+// for the same key share at most one loader, while every request streams
+// independently — nobody waits for the loader.
+func (s *FileServer) spawnLoader(name string) {
+	go func() {
+		if !s.fills.loaderEnter() {
+			return // shutting down: no new loads
+		}
+		defer s.fills.loaderLeave()
+		s.load(name)
+	}()
+}
+
+// load is one background fill: the same reserve-before-read Fill as
+// the sync path, run detached from any request.
+func (s *FileServer) load(name string) {
+	f, err := s.src.Open(name)
+	if err != nil {
+		return // the origin vanished; the next miss may retry
+	}
+	_, _, _ = s.cache.Fill(name, f) // stored, or silently dropped (reservation refused)
+	f.Close()
+	s.cache.RecordFill(domain.FillAsync)
+}
+
 // Shutdown stops the fill machinery: new background loaders are refused
 // and in-flight loaders are drained until ctx expires. A loader's
 // origin read is bounded by its reservation, so draining terminates on
