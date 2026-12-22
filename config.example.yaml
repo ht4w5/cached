@@ -1,0 +1,36 @@
+# cached — example configuration.
+#
+# Start with:  cached --config /etc/cached/config.yaml
+# Validate without serving:  cached --config /etc/cached/config.yaml --check-config
+#
+# Precedence: CLI flags override this file, this file overrides the
+# built-in defaults shown below. Every value here is the default; an
+# omitted key behaves identically.
+#
+# Size strings use binary units (16KiB, 4MiB, 40GiB) or plain byte
+# counts. Durations are Go durations (30s, 1m30s).
+
+server:
+  # TCP ("127.0.0.1:8080") or Unix socket ("unix:/run/cached/cached.sock").
+  # The default config path is /etc/cached/config.yaml when --config is
+  # not given; if that file does not exist, flags and defaults apply.
+  listen: 127.0.0.1:8080
+  # root: /srv/mirror          # required: the repository root to serve
+  # unix_socket_mode: "0660"    # unix listen only; nginx's user must share
+                                # the socket's group; octal, quoted or bare
+
+http:
+  h2c: true                    # h2c (prior knowledge) + HTTP/1.1 on one listener
+  read_timeout: 30s
+  write_timeout: 0s             # large slow downloads: no hard write timeout
+  idle_timeout: 120s
+  max_header_bytes: 16KiB
+  shutdown_timeout: 30s        # graceful drain deadline for active downloads
+
+log:
+  level: info                   # debug | info | warn | error
+  format: json                  # console for interactive use
+
+# Later feature slices add their own sections to this schema (cache,
+# admin, autoindex, rules). Keys for those sections are already accepted
+# in this file; their semantics arrive with the slices that own them.

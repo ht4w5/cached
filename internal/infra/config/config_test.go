@@ -1,0 +1,624 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// withDefaultPath points the probed default config path at a chosen
+// location, so Load("") tests are deterministic regardless of the machine
+// they run on.
+func withDefaultPath(t *testing.T, path string) {
+	t.Helper()
+	prev := DefaultPath
+	DefaultPath = path
+	t.Cleanup(func() { DefaultPath = prev })
+}
+
+// absentDefaultPath returns a path guaranteed not to exist.
+func absentDefaultPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "no-default-config.yaml")
+}
+
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// wantDefaults is the effective configuration when no flag and no file set
+// anything: the built-in defaults from the spec's YAML prototype.
+func wantDefaults() Config {
+	return Config{
+		Server: Server{
+			Listen:         "127.0.0.1:8080",
+			UnixSocketMode: 0o660,
+		},
+		HTTP: HTTP{
+			H2C:             true,
+			ReadTimeout:     30 * time.Second,
+			WriteTimeout:    0, // unlimited
+			IdleTimeout:     120 * time.Second,
+			MaxHeaderBytes:  16 << 10,
+			ShutdownTimeout: 30 * time.Second,
+		},
+		Log: Log{Level: "info", Format: "json"},
+	}
+}
+
+func TestLoadFlagsOnlyUsesDefaults(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	cfg, err := Load("", CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := wantDefaults()
+	want.Server.Root = "/srv/mirror"
+	if *cfg != want {
+		t.Errorf("Load flags-only = %+v, want %+v", *cfg, want)
+	}
+	if cfg.SourcePath != "" {
+		t.Errorf("SourcePath = %q, want empty (no file was read)", cfg.SourcePath)
+	}
+}
+
+func TestLoadMissingExplicitFileIsError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.yaml")
+	_, err := Load(missing, CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load(missing file) succeeded, want error")
+	}
+	for _, want := range []string{"config file", missing} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadAbsentDefaultFileIsNotAnError(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	// No -c given and the default path does not exist: flags and defaults
+	// only, no error.
+	cfg, err := Load("", CLI{Root: "/srv/mirror", Listen: "unix:/run/cached/cached.sock"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/run/cached/cached.sock" {
+		t.Errorf("listen = %q, want the --listen flag value", cfg.Server.Listen)
+	}
+	if cfg.SourcePath != "" {
+		t.Errorf("SourcePath = %q, want empty", cfg.SourcePath)
+	}
+}
+
+func TestLoadExistingDefaultFileIsUsed(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /from-default\n")
+	withDefaultPath(t, path)
+
+	cfg, err := Load("", CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Root != "/from-default" {
+		t.Errorf("root = %q, want the default file's value", cfg.Server.Root)
+	}
+	if cfg.SourcePath != path {
+		t.Errorf("SourcePath = %q, want %q", cfg.SourcePath, path)
+	}
+}
+
+func TestLoadRequiresRoot(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{})
+	if err == nil {
+		t.Fatal("Load without any root succeeded, want error")
+	}
+	for _, want := range []string{"server.root", "--root"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadRejectsBadListenAddress(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{Root: "/srv/mirror", Listen: "not an address"})
+	if err == nil {
+		t.Fatal("Load with malformed listen succeeded, want error")
+	}
+	for _, want := range []string{"server.listen", "not an address"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadServerSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  listen: unix:/run/cached/cached.sock
+  root: /srv/mirror
+  unix_socket_mode: "0600"
+`)
+
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/run/cached/cached.sock" {
+		t.Errorf("listen = %q, want the file's value", cfg.Server.Listen)
+	}
+	if cfg.Server.Root != "/srv/mirror" {
+		t.Errorf("root = %q, want the file's value", cfg.Server.Root)
+	}
+	if cfg.Server.UnixSocketMode != 0o600 {
+		t.Errorf("unix socket mode = %o, want 600", cfg.Server.UnixSocketMode)
+	}
+	if cfg.SourcePath != path {
+		t.Errorf("SourcePath = %q, want %q", cfg.SourcePath, path)
+	}
+}
+
+func TestLoadAcceptsUnquotedOctalSocketMode(t *testing.T) {
+	path := writeConfig(t, "server:\n  unix_socket_mode: 0644\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.UnixSocketMode != 0o644 {
+		t.Errorf("unix socket mode = %o, want 644 (octal, not decimal)", cfg.Server.UnixSocketMode)
+	}
+}
+
+func TestLoadInvalidUnixSocketModeFails(t *testing.T) {
+	for _, body := range []string{
+		"server:\n  unix_socket_mode: \"0999\"\n", // 9 is not an octal digit
+		"server:\n  unix_socket_mode: \"abc\"\n",
+		"server:\n  unix_socket_mode: \"17777\"\n", // setuid etc. is meaningless on a socket
+	} {
+		_, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", body)
+		}
+		if !strings.Contains(err.Error(), "server.unix_socket_mode") {
+			t.Errorf("Load(%q) error = %q, want naming server.unix_socket_mode", body, err)
+		}
+	}
+}
+
+func TestLoadListenPrecedenceFlagOverConfigOverDefault(t *testing.T) {
+	path := writeConfig(t, "server:\n  listen: unix:/from-config.sock\n")
+
+	// Flag beats config.
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", Listen: "127.0.0.1:9090"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "127.0.0.1:9090" {
+		t.Errorf("listen = %q, want the flag value", cfg.Server.Listen)
+	}
+
+	// Config beats default.
+	cfg, err = Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/from-config.sock" {
+		t.Errorf("listen = %q, want the file's value", cfg.Server.Listen)
+	}
+
+	// Neither: the built-in default.
+	empty := writeConfig(t, "server:\n  root: /srv/mirror\n")
+	cfg, err = Load(empty, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != DefaultListen {
+		t.Errorf("listen = %q, want %q", cfg.Server.Listen, DefaultListen)
+	}
+}
+
+func TestLoadRootFlagBeatsYAMLRoot(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /from-config\n")
+
+	cfg, err := Load(path, CLI{Root: "/from-flag"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Root != "/from-flag" {
+		t.Errorf("root = %q, want the flag value", cfg.Server.Root)
+	}
+}
+
+func TestLoadHTTPSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, `
+http:
+  h2c: false
+  read_timeout: 1m30s
+  write_timeout: 0s
+  idle_timeout: 5m
+  max_header_bytes: 64KiB
+  shutdown_timeout: 10s
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	http := cfg.HTTP
+	if http.H2C {
+		t.Error("h2c = true, want the file's false")
+	}
+	if http.ReadTimeout != 90*time.Second {
+		t.Errorf("read timeout = %v, want 1m30s", http.ReadTimeout)
+	}
+	if http.WriteTimeout != 0 {
+		t.Errorf("write timeout = %v, want 0 (unlimited)", http.WriteTimeout)
+	}
+	if http.IdleTimeout != 5*time.Minute {
+		t.Errorf("idle timeout = %v, want 5m", http.IdleTimeout)
+	}
+	if http.MaxHeaderBytes != 64<<10 {
+		t.Errorf("max header bytes = %d, want 64KiB", http.MaxHeaderBytes)
+	}
+	if http.ShutdownTimeout != 10*time.Second {
+		t.Errorf("shutdown timeout = %v, want 10s", http.ShutdownTimeout)
+	}
+}
+
+func TestLoadHTTPSectionPartialFillsDefaults(t *testing.T) {
+	path := writeConfig(t, "http:\n  max_header_bytes: 2048\n") // plain byte integer
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.HTTP.MaxHeaderBytes != 2048 {
+		t.Errorf("max header bytes = %d, want 2048", cfg.HTTP.MaxHeaderBytes)
+	}
+	if !cfg.HTTP.H2C {
+		t.Error("h2c = false, want default true when the key is omitted")
+	}
+	if cfg.HTTP.ReadTimeout != DefaultReadTimeout {
+		t.Errorf("read timeout = %v, want default %v", cfg.HTTP.ReadTimeout, DefaultReadTimeout)
+	}
+	if cfg.HTTP.ShutdownTimeout != DefaultShutdownTimeout {
+		t.Errorf("shutdown timeout = %v, want default %v", cfg.HTTP.ShutdownTimeout, DefaultShutdownTimeout)
+	}
+}
+
+func TestLoadLogSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, "log:\n  level: debug\n  format: console\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Log.Level != "debug" {
+		t.Errorf("level = %q, want debug", cfg.Log.Level)
+	}
+	if cfg.Log.Format != "console" {
+		t.Errorf("format = %q, want console", cfg.Log.Format)
+	}
+}
+
+func TestLoadLogLevelFlagBeatsYAML(t *testing.T) {
+	path := writeConfig(t, "log:\n  level: warn\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", LogLevel: "error"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Log.Level != "error" {
+		t.Errorf("level = %q, want the flag value", cfg.Log.Level)
+	}
+}
+
+func TestLoadInvalidLogValuesFailWithKeyNames(t *testing.T) {
+	tests := []struct {
+		body string
+		want string
+	}{
+		{
+			"log:\n  level: loud\n",
+			`log.level: invalid log level "loud" (want debug, info, warn, or error)`,
+		},
+		{
+			"log:\n  format: xml\n",
+			`log.format: invalid log format "xml" (want json or console)`,
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
+	}
+}
+
+func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
+	withDefaultPath(t, absentDefaultPath(t))
+
+	_, err := Load("", CLI{Root: "/srv/mirror", LogLevel: "loud"})
+	if err == nil {
+		t.Fatal("Load with --log-level loud succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `invalid log level "loud"`) {
+		t.Errorf("error = %q, want naming the flag's bad value", err)
+	}
+}
+
+func TestLoadAcceptsUnshippedSections(t *testing.T) {
+	// cache, admin, autoindex, and rules belong to later feature slices.
+	// Their keys must not break loading: the full key sets arrive with those
+	// slices, so existing operator files keep working as each one ships.
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+http:
+  read_timeout: 45s
+cache:
+  max_size: 40GiB
+  shards: 64
+  admission_weight: hybrid
+admin:
+  listen: 0.0.0.0:9090
+autoindex:
+  mode: json
+rules:
+  - match: { path_suffix: .iso }
+    cache: never
+`)
+
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.HTTP.ReadTimeout != 45*time.Second {
+		t.Errorf("read timeout = %v, want 45s from the shipped section", cfg.HTTP.ReadTimeout)
+	}
+	if cfg.Cache.MaxSize != 40<<30 {
+		t.Errorf("cache max size = %d, want 40GiB", cfg.Cache.MaxSize)
+	}
+}
+
+func TestCacheSizeFlagBeatsYAMLKey(t *testing.T) {
+	path := writeConfig(t, "cache:\n  max_size: 1GiB\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", CacheSize: "2GiB"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.MaxSize != 2<<30 {
+		t.Errorf("cache max size = %d, want the flag's 2GiB", cfg.Cache.MaxSize)
+	}
+}
+
+func TestCacheSizePlumbingRejectsBadValues(t *testing.T) {
+	// The flag and the YAML key are parsed-but-unconsumed until the cache
+	// slice (ticket 03) gives them semantics — but parsing stays honest.
+	_, err := Load(writeConfig(t, "cache:\n  max_size: bogus\n"), CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load with cache.max_size: bogus succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `cache.max_size: invalid size "bogus"`) {
+		t.Errorf("error = %q, want naming cache.max_size", err)
+	}
+
+	_, err = Load("", CLI{Root: "/srv/mirror", CacheSize: "9GB"})
+	if err == nil {
+		t.Fatal("Load with --cache-size 9GB succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `--cache-size: invalid size "9GB"`) {
+		t.Errorf("error = %q, want naming --cache-size", err)
+	}
+}
+
+func TestLoadNullUnshippedSectionsStillLoad(t *testing.T) {
+	// A section key left empty is legal YAML; unshipped sections must
+	// not break loading whatever shape they arrive in (as long as it is
+	// syntactically valid and, when present as a mapping, key-tolerant).
+	for _, body := range []string{
+		"cache:\n",
+		"cache: ~\n",
+		"admin:\n",
+		"autoindex: ~\n",
+	} {
+		if _, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"}); err != nil {
+			t.Errorf("Load(%q): %v, want success", body, err)
+		}
+	}
+}
+
+func TestLoadUnknownKeysInShippedSectionsFail(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"typo in server",
+			"server:\n  lisen: 127.0.0.1:8080\n",
+			"field lisen not found",
+		},
+		{
+			"typo in http",
+			"http:\n  read_timout: 30s\n",
+			"field read_timout not found",
+		},
+		{
+			"unknown top-level section",
+			"netwerk:\n  listen: x\n",
+			"field netwerk not found",
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("%s: Load succeeded, want error", tt.name)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error = %q, want containing %q", tt.name, err, tt.want)
+		}
+	}
+}
+
+func TestLoadYAMLSyntaxErrorNamesTheFile(t *testing.T) {
+	path := writeConfig(t, "server:\n  listen [broken\n")
+
+	_, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load with broken YAML succeeded, want error")
+	}
+	for _, want := range []string{"config file", path} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want mentioning %q", err, want)
+		}
+	}
+}
+
+func TestLoadEmptyConfigFileUsesDefaults(t *testing.T) {
+	for _, tt := range []struct{ name, body string }{
+		{"empty", ""},
+		{"comments", "# nothing configured\n# yet\n"},
+	} {
+		cfg, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err != nil {
+			t.Fatalf("%s: Load: %v", tt.name, err)
+		}
+		if cfg.Server.Listen != DefaultListen {
+			t.Errorf("%s: listen = %q, want default", tt.name, cfg.Server.Listen)
+		}
+		if cfg.HTTP.ReadTimeout != DefaultReadTimeout {
+			t.Errorf("%s: read timeout = %v, want default", tt.name, cfg.HTTP.ReadTimeout)
+		}
+	}
+}
+
+func TestLoadRejectsMultiDocumentFile(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /one\n---\nserver:\n  root: /two\n")
+
+	_, err := Load(path, CLI{})
+	if err == nil {
+		t.Fatal("Load of a two-document file succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "more than one YAML document") {
+		t.Errorf("error = %q, want the multi-document complaint", err)
+	}
+}
+
+func TestLoadMalformedHTTPValuesFailWithKeyNames(t *testing.T) {
+	tests := []struct {
+		body string
+		want string
+	}{
+		{
+			"http:\n  read_timeout: x\n",
+			`http.read_timeout: invalid duration "x"`,
+		},
+		{
+			"http:\n  read_timeout: 30\n", // bare integers are not Go durations
+			`http.read_timeout: invalid duration "30"`,
+		},
+		{
+			"http:\n  write_timeout: -1s\n",
+			"http.write_timeout: must not be negative",
+		},
+		{
+			"http:\n  max_header_bytes: 16XiB\n",
+			`http.max_header_bytes: invalid size "16XiB"`,
+		},
+		{
+			"http:\n  max_header_bytes: -2048\n",
+			`http.max_header_bytes: invalid size "-2048"`,
+		},
+		{
+			"http:\n  idle_timeout: sometime\n",
+			`http.idle_timeout: invalid duration "sometime"`,
+		},
+		{
+			// Wrong node kinds are rejected by the YAML layer with the
+			// offending line (the unmarshaler only sees the value, not the
+			// key); the parse pass owns key-named messages.
+			"http:\n  shutdown_timeout: [1, 2]\n",
+			"line 2: want a scalar value, got a sequence",
+		},
+		{
+			"http:\n  h2c: maybe\n",
+			"line 2: cannot construct !!str `maybe` into bool",
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
+	}
+}
+
+func TestParseSize(t *testing.T) {
+	const gib = 1 << 30
+	tests := []struct {
+		in      string
+		want    int64
+		wantErr string
+	}{
+		// Spec forms: binary (IEC) units.
+		{in: "40GiB", want: 40 * gib},
+		{in: "1GiB", want: 1 * gib},
+		{in: "4MiB", want: 4 << 20},
+		{in: "16KiB", want: 16 << 10},
+		{in: "1TiB", want: 1 << 40},
+		// Plain byte integers are accepted too.
+		{in: "16384", want: 16384},
+		{in: "0", want: 0},
+		// Units are case-insensitive; a bare B and inner spaces are allowed.
+		{in: "16kib", want: 16 << 10},
+		{in: "40B", want: 40},
+		{in: "16 KiB", want: 16 << 10},
+
+		{in: "", wantErr: `invalid size ""`},
+		{in: "40GB", wantErr: `invalid size "40GB"`}, // decimal units rejected
+		{in: "GiB", wantErr: `invalid size "GiB"`},
+		{in: "40XiB", wantErr: `invalid size "40XiB"`},
+		{in: "-16KiB", wantErr: `invalid size "-16KiB"`},
+		{in: "1.5GiB", wantErr: `invalid size "1.5GiB"`}, // integer mantissa only
+		{in: "999999999PiB", wantErr: "overflows"},       // cannot overflow silently
+	}
+	for _, tt := range tests {
+		got, err := ParseSize(tt.in)
+		if tt.wantErr != "" {
+			if err == nil {
+				t.Errorf("ParseSize(%q) = %d, want error", tt.in, got)
+			} else if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("ParseSize(%q) error = %q, want containing %q", tt.in, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseSize(%q): %v", tt.in, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("ParseSize(%q) = %d, want %d", tt.in, got, tt.want)
+		}
+	}
+}
