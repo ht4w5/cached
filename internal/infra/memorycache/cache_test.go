@@ -318,6 +318,40 @@ func TestFillNeverEvictsForAnEntryThatCannotFit(t *testing.T) {
 	}
 }
 
+func TestRecordAccumulatesDecisionAndEntryStats(t *testing.T) {
+	// Decision counters and bytes-served counters accumulate on the
+	// cache for the later metrics/admin slices; per-entry stats describe
+	// the hit path (a MISS's bytes still count in the aggregate).
+	cache := newCache(t, 1<<20, 1)
+	entry, stored, err := cacheFill(t, cache, "repomd.xml", 500)
+	if err != nil || !stored {
+		t.Fatalf("fill: stored=%t err=%v", stored, err)
+	}
+
+	cache.RecordMiss(500)       // the filling request, delivered from RAM
+	cache.RecordHit(entry, 100) // a later range request
+	cache.RecordHit(entry, 0)   // a conditional 304 on the entry
+	cache.RecordBypass(4000)    // an over-cutoff stream from disk
+
+	if got := entry.Hits(); got != 2 {
+		t.Errorf("entry hits = %d, want 2 (the two HIT responses)", got)
+	}
+	if got := entry.BytesServed(); got != 100 {
+		t.Errorf("entry bytes served = %d, want 100", got)
+	}
+
+	st := cache.Stats()
+	if st.Hits != 2 || st.Misses != 1 || st.Bypasses != 1 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 2/1/1", st.Hits, st.Misses, st.Bypasses)
+	}
+	if st.BytesServedFromCache != 600 {
+		t.Errorf("bytes served from cache = %d, want 600 (500 MISS + 100 HIT)", st.BytesServedFromCache)
+	}
+	if st.BytesServedFromDisk != 4000 {
+		t.Errorf("bytes served from disk = %d, want 4000", st.BytesServedFromDisk)
+	}
+}
+
 func TestNewRejectsInvalidOptions(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

@@ -61,6 +61,18 @@ type Cache interface {
 	// last committer's entry wins, earlier bytes are released.
 	Fill(key string, f File) (*Entry, bool, error)
 
+	// RecordHit counts one completed HIT response of bodyBytes served
+	// from e; it also accumulates the entry's own hit-path stats.
+	RecordHit(e *Entry, bodyBytes int64)
+
+	// RecordMiss counts one completed MISS response: the filling request,
+	// delivered from the freshly stored entry.
+	RecordMiss(bodyBytes int64)
+
+	// RecordBypass counts one completed BYPASS response of bodyBytes
+	// streamed from the origin.
+	RecordBypass(bodyBytes int64)
+
 	// Stats snapshots the counters.
 	Stats() Stats
 }

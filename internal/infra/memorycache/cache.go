@@ -11,6 +11,7 @@ package memorycache
 import (
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"github.com/ht4w5/cached/internal/domain"
 )
@@ -34,6 +35,11 @@ type Options struct {
 // Cache is a sharded, hard-capped domain.Cache.
 type Cache struct {
 	shards []*shard
+
+	// Serving counters (decisions and bytes delivered) for the later
+	// admin/metrics slice; the memory counters live on the shards.
+	hits, misses, bypasses        atomic.Int64
+	bytesFromCache, bytesFromDisk atomic.Int64
 }
 
 // compile-time interface check.
@@ -118,9 +124,36 @@ func grew(f domain.File) bool {
 	return n > 0
 }
 
+// RecordHit counts one completed HIT response served from e.
+func (c *Cache) RecordHit(e *domain.Entry, bodyBytes int64) {
+	c.hits.Add(1)
+	c.bytesFromCache.Add(bodyBytes)
+	e.RecordHit(bodyBytes)
+}
+
+// RecordMiss counts one completed MISS response: the filling request,
+// delivered from the freshly stored entry.
+func (c *Cache) RecordMiss(bodyBytes int64) {
+	c.misses.Add(1)
+	c.bytesFromCache.Add(bodyBytes)
+}
+
+// RecordBypass counts one completed BYPASS response streamed from the
+// origin.
+func (c *Cache) RecordBypass(bodyBytes int64) {
+	c.bypasses.Add(1)
+	c.bytesFromDisk.Add(bodyBytes)
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
-	var st domain.Stats
+	st := domain.Stats{
+		Hits:                 c.hits.Load(),
+		Misses:               c.misses.Load(),
+		Bypasses:             c.bypasses.Load(),
+		BytesServedFromCache: c.bytesFromCache.Load(),
+		BytesServedFromDisk:  c.bytesFromDisk.Load(),
+	}
 	for _, s := range c.shards {
 		s.mu.Lock()
 		st.Entries += int64(len(s.entries))

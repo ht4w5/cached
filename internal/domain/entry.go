@@ -33,10 +33,11 @@ type Entry struct {
 	bytesServed atomic.Int64
 }
 
-// RecordServed records one completed response delivered from this entry:
-// Hits counts responses served from these bytes (the filling response
-// included), BytesServed the body bytes actually delivered.
-func (e *Entry) RecordServed(bodyBytes int64) {
+// RecordHit records one completed HIT response served from this entry:
+// Hits counts the responses that found it in cache, BytesServed the
+// body bytes those responses delivered. (The filling request's bytes
+// count only in the cache's aggregate MISS counters.)
+func (e *Entry) RecordHit(bodyBytes int64) {
 	e.hits.Add(1)
 	e.bytesServed.Add(bodyBytes)
 }
