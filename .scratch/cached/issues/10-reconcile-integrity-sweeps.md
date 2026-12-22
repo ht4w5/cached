@@ -8,7 +8,7 @@ stalls.
 
 **Blocked by:** 09 (admin API + metrics — drift/integrity metrics surface there).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] Reconcile sweep (`cache.reconcile_interval`, default 1m): walks shards, recomputes actual accounted bytes, compares to atomic counters; drift → zerolog error + `cached_reconcile_drift_total` metric
 - [x] Opt-in integrity mode (`cache.integrity_check`, default false): CRC32C computed at admission, verified on its own cadence (`cache.integrity_interval`, default 10m — deliberately slower than reconcile; hashing the whole cache every minute would burn CPU)
@@ -88,3 +88,7 @@ waited on at shutdown. Tests at the pre-agreed seams: injected drift and corrupt
 entry fields) surface via the sweeps — domain seam for findings/eviction semantics, HTTP seam for
 exposition, logs, and a no-stall hammering load with both sweeps at 2ms cadences; CLI seam for the
 lifecycle. `gofmt`/`go vet` clean, `go test -race ./...` green (sweep suites re-run `-count=5`).
+
+## Answer
+
+Reconcile + opt-in integrity sweeps merged to `spec/cached` in merge commit `f94584f` ("merge: ticket 10 — reconcile + integrity sweeps"). All checklist items done TDD-first; gates green at the merge. Key facts: `domain.Auditor` seam (`Reconcile`/`VerifyIntegrity`) with findings types; reconcile is report-only under a consistent per-shard lock pair (zero false positives under concurrent traffic — pinned by tests); integrity hashes CRC32C outside the lock (entries immutable after admission), evicts under a re-checked identity hold; metric names kept exactly as pre-registered (`cached_reconcile_drift_total`, `cached_integrity_failures_total`); `0s` disables a sweep. Follow-up flagged for ticket 12: `config.example.yaml` should gain the three sweep keys. Details in `## Comments` above.
