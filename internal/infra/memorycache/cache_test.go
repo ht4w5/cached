@@ -360,6 +360,68 @@ func TestRecordAccumulatesDecisionAndEntryStats(t *testing.T) {
 	}
 }
 
+func TestRecordStaleCountsItsOwnDecision(t *testing.T) {
+	// STALE is its own decision value (ticket 05): a re-filled
+	// response counts in its own counter, never inside hits or misses,
+	// and its bytes were served from RAM like a MISS.
+	cache := newCache(t, 1<<20, 1)
+
+	cache.RecordStale(500)
+	cache.RecordStale(100) // a later range request on the re-filled entry
+
+	st := cache.Stats()
+	if st.Stales != 2 {
+		t.Errorf("stales = %d, want 2", st.Stales)
+	}
+	if st.Hits != 0 || st.Misses != 0 || st.Bypasses != 0 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 0/0/0 (STALE is separate)",
+			st.Hits, st.Misses, st.Bypasses)
+	}
+	if st.BytesServedFromCache != 600 {
+		t.Errorf("bytes served from cache = %d, want 600 (both STALE responses served from RAM)",
+			st.BytesServedFromCache)
+	}
+	if st.BytesServedFromDisk != 0 {
+		t.Errorf("bytes served from disk = %d, want 0", st.BytesServedFromDisk)
+	}
+}
+
+func TestEvictRemovesEntryAndReleasesBytes(t *testing.T) {
+	// Freshness invalidates a changed entry via Evict: the entry is
+	// gone, its bytes are released — and it is not counted as a
+	// pressure eviction, so the eviction counter stays a retention
+	// signal (a repo sync that revalidates everything must not look
+	// like memory pressure).
+	const key = "dists/Release"
+	cache := newCache(t, 1<<20, 4)
+	entry, stored, err := cacheFill(t, cache, key, 500)
+	if err != nil || !stored {
+		t.Fatalf("fill: stored=%t err=%v", stored, err)
+	}
+
+	if ok := cache.Evict("no-such-key"); ok {
+		t.Error("Evict of an absent key = true, want false")
+	}
+	if ok := cache.Evict(key); !ok {
+		t.Fatal("Evict of a stored key = false, want true")
+	}
+	if _, hit := cache.Lookup(key); hit {
+		t.Error("Lookup after Evict: hit, want miss")
+	}
+
+	st := cache.Stats()
+	if st.Entries != 0 || st.AccountedBytes != 0 {
+		t.Errorf("after Evict entries=%d accounted=%d, want 0/0 (the entry's bytes are released)",
+			st.Entries, st.AccountedBytes)
+	}
+	if st.Evictions != 0 {
+		t.Errorf("evictions = %d, want 0 (an invalidation is not a pressure eviction)", st.Evictions)
+	}
+	if entry.Hits() != 0 {
+		t.Errorf("evicted entry hits = %d, want its recorded past untouched", entry.Hits())
+	}
+}
+
 func TestConcurrentFillsHoldCapInvariantAndZeroDrift(t *testing.T) {
 	// The hard cap is the ticket's core promise: under fuzzed
 	// concurrent fills — duplicate keys, over-quota candidates, injected

@@ -3,6 +3,7 @@ package memorycache
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ht4w5/cached/internal/domain"
 )
@@ -55,13 +56,21 @@ func (s *shard) reserve(need int64) bool {
 	return true
 }
 
-// evict removes one stored entry — map, policy, accounted bytes — and
-// counts it. Caller holds s.mu.
+// evict removes one stored entry and counts it as a pressure eviction.
+// Caller holds s.mu.
 func (s *shard) evict(e *domain.Entry) {
+	s.remove(e)
+	s.evictions.Add(1)
+}
+
+// remove deletes one stored entry — map, policy, accounted bytes —
+// without counting it. Pressure evictions count (evict); replacements
+// (commit) and revalidation invalidations (Evict) do not: the eviction
+// counter stays a retention signal. Caller holds s.mu.
+func (s *shard) remove(e *domain.Entry) {
 	delete(s.entries, e.Key)
 	s.policy.Remove(e)
 	s.acc.accounted.Add(-accountedBytes(e.Key, int64(len(e.Bytes))))
-	s.evictions.Add(1)
 }
 
 // release returns a reservation the fill could not complete. The total
@@ -85,6 +94,10 @@ func (s *shard) commit(key string, value []byte, st domain.FileStat, need int64)
 		ModTime: st.ModTime,
 		ETag:    domain.ETag(st.ModTime, st.Size),
 	}
+	// Admission is a validation: the bytes were just read from a file
+	// whose stat reported exactly this size and mtime, so the freshness
+	// window (ticket 05) starts here.
+	e.MarkValidated(time.Now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.entries[key]; ok {

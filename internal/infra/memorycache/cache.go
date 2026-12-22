@@ -38,8 +38,8 @@ type Cache struct {
 
 	// Serving counters (decisions and bytes delivered) for the later
 	// admin/metrics slice; the memory counters live on the shards.
-	hits, misses, bypasses        atomic.Int64
-	bytesFromCache, bytesFromDisk atomic.Int64
+	hits, misses, bypasses, stales atomic.Int64
+	bytesFromCache, bytesFromDisk  atomic.Int64
 }
 
 // compile-time interface check.
@@ -79,6 +79,21 @@ func (c *Cache) Lookup(key string) (*domain.Entry, bool) {
 	}
 	s.mu.Unlock()
 	return e, ok
+}
+
+// Evict removes the entry stored under key, reporting whether one was
+// present. Revalidation calls this to invalidate an entry whose origin
+// changed: the removal releases its bytes but is not a pressure
+// eviction, so the eviction counter stays a retention signal.
+func (c *Cache) Evict(key string) bool {
+	s := c.shard(key)
+	s.mu.Lock()
+	e, ok := s.entries[key]
+	if ok {
+		s.remove(e)
+	}
+	s.mu.Unlock()
+	return ok
 }
 
 // Fill reads the whole content of f into the cache under key,
@@ -145,12 +160,21 @@ func (c *Cache) RecordBypass(bodyBytes int64) {
 	c.bytesFromDisk.Add(bodyBytes)
 }
 
+// RecordStale counts one completed STALE response: revalidation found
+// the origin changed and this request re-filled, serving the fresh
+// bytes from RAM.
+func (c *Cache) RecordStale(bodyBytes int64) {
+	c.stales.Add(1)
+	c.bytesFromCache.Add(bodyBytes)
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
 	st := domain.Stats{
 		Hits:                 c.hits.Load(),
 		Misses:               c.misses.Load(),
 		Bypasses:             c.bypasses.Load(),
+		Stales:               c.stales.Load(),
 		BytesServedFromCache: c.bytesFromCache.Load(),
 		BytesServedFromDisk:  c.bytesFromDisk.Load(),
 	}
