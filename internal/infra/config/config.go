@@ -65,6 +65,11 @@ const (
 	// a positive window batches the stats for very high QPS at the cost
 	// of bounded staleness (the freshness slice, ticket 05).
 	DefaultCacheRevalidateTTL time.Duration = 0
+
+	// DefaultAutoindexMode is the autoindex default: html keeps the
+	// listings a mirror converting from nginx `autoindex on` had
+	// (ticket 08).
+	DefaultAutoindexMode = domain.IndexHTML
 )
 
 // MaxCacheShards bounds cache.shards: shards are cheap but not free
@@ -87,10 +92,11 @@ type CLI struct {
 // flag > config file > default. Load never returns a Config it has not
 // validated.
 type Config struct {
-	Server Server
-	HTTP   HTTP
-	Log    Log
-	Cache  Cache
+	Server    Server
+	HTTP      HTTP
+	Log       Log
+	Cache     Cache
+	Autoindex Autoindex
 
 	// Rules are the typed, validated path rules in config order
 	// (ADR-0003); the composition root compiles them into the runtime
@@ -181,6 +187,15 @@ type Cache struct {
 	RevalidateTTL time.Duration
 }
 
+// Autoindex mirrors the YAML `autoindex` section (ticket 08): the
+// static listing mode for the whole server.
+type Autoindex struct {
+	// Mode selects how directory requests are answered: a human HTML
+	// listing (html), nginx-JSON-compatible listings (json), or 404
+	// (off).
+	Mode domain.IndexMode
+}
+
 // Load resolves the effective configuration. A non-empty path must name
 // a readable YAML file; an empty path probes DefaultPath and silently
 // falls back to flags and defaults when it is absent. Malformed values
@@ -213,17 +228,22 @@ func Load(path string, cli CLI) (*Config, error) {
 // owns are typed (server, http, log, cache); later slices extend the
 // typed structs with their own keys and keep unshipped sections raw.
 type fileConfig struct {
-	Server serverFile `yaml:"server"`
-	HTTP   httpFile   `yaml:"http"`
-	Log    logFile    `yaml:"log"`
-	Cache  cacheFile  `yaml:"cache"`
-	Rules  []ruleFile `yaml:"rules"`
+	Server    serverFile    `yaml:"server"`
+	HTTP      httpFile      `yaml:"http"`
+	Log       logFile       `yaml:"log"`
+	Cache     cacheFile     `yaml:"cache"`
+	Autoindex autoindexFile `yaml:"autoindex"`
+	Rules     []ruleFile    `yaml:"rules"`
 
 	// Sections owned by later feature slices are captured raw: their
 	// semantics and full key sets arrive with those slices, so files
 	// written against them must not break loading here.
-	Admin     yaml.Node `yaml:"admin"`
-	Autoindex yaml.Node `yaml:"autoindex"`
+	Admin yaml.Node `yaml:"admin"`
+}
+
+// autoindexFile mirrors one YAML `autoindex` entry (ticket 08).
+type autoindexFile struct {
+	Mode scalar `yaml:"mode"`
 }
 
 // ruleFile mirrors one YAML `rules[]` entry (ticket 07, ADR-0003): a
@@ -400,6 +420,17 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, fmt.Errorf("http.max_header_bytes: %w", err)
 		}
 		cfg.HTTP.MaxHeaderBytes = int(n)
+	}
+
+	cfg.Autoindex.Mode = DefaultAutoindexMode
+	if file.Autoindex.Mode != "" {
+		switch m := domain.IndexMode(strings.TrimSpace(string(file.Autoindex.Mode))); m {
+		case domain.IndexHTML, domain.IndexJSON, domain.IndexOff:
+			cfg.Autoindex.Mode = m
+		default:
+			return nil, fmt.Errorf("autoindex.mode: invalid value %q (want html, json, or off)",
+				string(file.Autoindex.Mode))
+		}
 	}
 
 	cfg.Log.Level = pick(cli.LogLevel, file.Log.Level, DefaultLogLevel)
