@@ -7,7 +7,7 @@ the full decision lifecycle end to end.
 
 **Blocked by:** 08 (autoindex), 10 (reconcile + integrity sweeps — completes the feature set).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `go test -race ./...` fully green; `go vet ./...` clean
 - [ ] Benchmarks: hit path ≤ 1 alloc/op (headers only); miss path dominated by the origin read; rules matcher scan negligible
