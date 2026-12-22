@@ -616,27 +616,36 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
 	// A cap smaller than the fixture tree: every response must still
 	// carry the right bytes, the cap is never exceeded, and pressure
-	// evicts (a re-request of the first file is a MISS again, not a
-	// stale HIT).
+	// still turns over the cache (a re-request of the first file is a
+	// MISS again, not a stale HIT).
+	//
+	// Since retention ranks by frequency (ADR-0001), the turnover
+	// needs candidates that outrank the victims: the first-time
+	// /sub/nested.txt streams BYPASS until its second request beats
+	// the one-hit file.bin and file.txt, and the warm re-request of
+	// file.txt then beats the freshly stored nested entry.
 	//
 	// Deterministic sizing (single shard, sequential requests):
-	// file.txt accounts for 8+1000+256 = 1264, file.bin for 8+14+256 =
-	// 278; a cap of 1542 holds exactly those two.
+	// file.txt accounts for 8+1000+256 = 1264, file.bin for 8+15+256 =
+	// 279, sub/nested.txt for 14+14+256 = 284; a cap of 1543 holds
+	// exactly the first two.
 	srv, _, cache := newCachedServer(t, cacheOptions{
-		cap:          1542,
+		cap:          1543,
 		maxEntrySize: 1 << 30,
 		shards:       1,
 	})
 
 	gets := []struct {
-		path, wantBody string
+		path, wantBody, wantStatus string
 	}{
-		{"/file.txt", fileContent()},
-		{"/file.bin", "\x00binary\x1fcontent"},
-		{"/sub/nested.txt", "nested content"},
-		{"/file.txt", fileContent()}, // was evicted: MISS again
+		{"/file.txt", fileContent(), "MISS"}, // filled
+		{"/file.txt", fileContent(), "HIT"},  // second access: promoted, rank 2
+		{"/file.bin", "\x00binary\x1fcontent", "MISS"},
+		{"/sub/nested.txt", "nested content", "BYPASS"}, // one hit loses the admission test
+		{"/sub/nested.txt", "nested content", "MISS"},   // rank 2 beats file.bin and file.txt
+		{"/file.txt", fileContent(), "MISS"},            // was evicted: refilled, not a stale HIT
 	}
-	for i, g := range gets {
+	for _, g := range gets {
 		resp, err := srv.Client().Get(srv.URL + g.path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", g.path, err)
@@ -649,22 +658,17 @@ func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
 		if string(body) != g.wantBody {
 			t.Errorf("GET %s: body = %q, want the origin bytes", g.path, body)
 		}
-		wantStatus := "MISS"
-		if i == 3 {
-			// file.txt was evicted under pressure, so the re-request
-			// refills rather than serving a HIT.
-			if got := resp.Header.Get("Cached-Status"); got != wantStatus {
-				t.Errorf("re-GET /file.txt Cached-Status = %q, want %q (evicted under pressure)", got, wantStatus)
-			}
+		if got := resp.Header.Get("Cached-Status"); got != g.wantStatus {
+			t.Errorf("GET %s Cached-Status = %q, want %q", g.path, got, g.wantStatus)
 		}
 	}
 
 	st := cache.Stats()
-	if st.AccountedBytes > 1542 {
-		t.Errorf("accounted bytes = %d exceeds the cap 1542", st.AccountedBytes)
+	if st.AccountedBytes > 1543 {
+		t.Errorf("accounted bytes = %d exceeds the cap 1543", st.AccountedBytes)
 	}
-	if st.Evictions < 1 {
-		t.Error("evictions = 0, want at least one entry evicted under pressure")
+	if st.Evictions < 3 {
+		t.Errorf("evictions = %d, want at least three entries evicted under pressure", st.Evictions)
 	}
 }
 

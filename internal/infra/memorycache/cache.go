@@ -26,10 +26,20 @@ type Options struct {
 	// Must be at least 1.
 	Shards int
 
-	// NewPolicy builds one retention policy per shard. Nil selects the
-	// temporary always-admit LRU; ticket 04 passes the W-TinyLFU factory
-	// here instead — accounting and sharding stay untouched.
-	NewPolicy func() domain.Policy
+	// Retention (ADR-0001, ticket 04). Zero values select the
+	// defaults; explicit out-of-range values fail New with an error
+	// naming the option.
+	//
+	// WindowRatio is the window's share of each shard's quota
+	// (default 0.01); ProtectedRatio is the protected share of the
+	// main space (default 0.80); SketchWidthBits sizes the cache-wide
+	// frequency sketch (default 22: 4 rows × 2^22 4-bit counters,
+	// shared across the shards); AdmissionWeight selects the sketch
+	// increment per access (default hybrid).
+	WindowRatio     float64
+	ProtectedRatio  float64
+	SketchWidthBits int
+	AdmissionWeight domain.AdmissionWeight
 }
 
 // Cache is a sharded, hard-capped domain.Cache.
@@ -46,9 +56,10 @@ type Cache struct {
 var _ domain.Cache = (*Cache)(nil)
 
 // New builds a cache of the configured shards under a hard cap. Each
-// shard owns a Cap/Shards byte quota: no cross-shard eviction machinery,
-// at the documented cost that path-hash skew can strand up to one
-// shard's quota.
+// shard owns a Cap/Shards byte quota and its own W-TinyLFU retention
+// policy (window, segmented main space, frequency sketch): no
+// cross-shard eviction machinery, at the documented cost that
+// path-hash skew can strand up to one shard's quota.
 func New(opts Options) (*Cache, error) {
 	if opts.Cap <= 0 {
 		return nil, fmt.Errorf("cache cap must be positive (got %d)", opts.Cap)
@@ -56,14 +67,14 @@ func New(opts Options) (*Cache, error) {
 	if opts.Shards < 1 {
 		return nil, fmt.Errorf("cache shards must be at least 1 (got %d)", opts.Shards)
 	}
-	newPolicy := opts.NewPolicy
-	if newPolicy == nil {
-		newPolicy = func() domain.Policy { return newLRU() }
+	ro, err := resolveRetention(opts)
+	if err != nil {
+		return nil, err
 	}
 	c := &Cache{shards: make([]*shard, opts.Shards)}
 	quota := opts.Cap / int64(opts.Shards)
 	for i := range c.shards {
-		c.shards[i] = newShard(quota, newPolicy())
+		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro))
 	}
 	return c, nil
 }

@@ -1,15 +1,38 @@
 package domain
 
+// AdmissionWeight selects how much one access adds to the retention
+// policy's frequency sketch (ADR-0001): ranking purely by request
+// count starves hot multi-GiB ISOs, so the increment can approximate
+// the traffic an access generated instead. Sketch increments are
+// saturating 4-bit additions; large increments simply saturate a hot
+// key faster.
+type AdmissionWeight string
+
+const (
+	// WeightRequests counts accesses: +1 each, the classic W-TinyLFU.
+	WeightRequests AdmissionWeight = "requests"
+	// WeightBytes counts traffic: +1 per 64KiB of entry size, at
+	// least 1 per access.
+	WeightBytes AdmissionWeight = "bytes"
+	// WeightHybrid mixes both: 1 + log2(size/64KiB), at least 1 per
+	// access. The default; to be validated against a production
+	// dataset when one arrives.
+	WeightHybrid AdmissionWeight = "hybrid"
+)
+
 // AdmissionPolicy decides which candidates may enter the cache: it is
 // called before any byte is reserved, so a rejected candidate never
-// costs accounting work. The cache-core slice (ticket 03) ships an
-// always-admit implementation; the W-TinyLFU retention policy
-// (ticket 04) swaps it at this seam — comparing candidates against
-// eviction victims — without touching accounting or sharding.
+// costs accounting work. The W-TinyLFU retention policy (ticket 04)
+// implements it with a frequency admission test against the current
+// eviction victim.
 type AdmissionPolicy interface {
 	// Admit reports whether a candidate (key, accounted bytes) may be
-	// stored. Rejected candidates are not cached; the caller streams the
-	// origin instead (BYPASS).
+	// stored. It is called exactly once per fill attempt, under the
+	// owning shard's lock, and must record the access in its frequency
+	// bookkeeping even when rejecting — rejected candidates stream
+	// (BYPASS) and still count, so their next request ranks higher.
+	// Rejected candidates are not cached; the caller streams the
+	// origin instead.
 	Admit(key string, accounted int64) bool
 }
 
@@ -36,8 +59,9 @@ type Evictor interface {
 
 // Policy is one shard's retention brain: admission plus the eviction
 // order, implemented by a single object so an admission test can see
-// the current victims. Ticket 03 ships an always-admit LRU here;
-// ticket 04 replaces the implementation at this seam.
+// the current victims. Ticket 03 shipped an always-admit LRU here;
+// ticket 04 replaced it with the W-TinyLFU policy (ADR-0001) at this
+// same seam — accounting and sharding untouched.
 //
 // All methods are called under the owning shard's lock; implementations
 // must not call back into the cache.

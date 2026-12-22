@@ -250,10 +250,12 @@ func cacheFill(t *testing.T, c *memorycache.Cache, key string, valueLen int) (*d
 	return c.Fill(key, &fakeFile{content: value(valueLen), size: int64(valueLen), errAt: -1, err: io.ErrClosedPipe})
 }
 
-func TestFillEvictsLeastRecentlyUsedToMakeRoom(t *testing.T) {
-	// Two entries fit the cap exactly; the third evicts the least
-	// recently used. A lookup keeps an entry hot, so the untouched one
-	// is the victim.
+func TestFillUnderPressureEvictsOnlyBeatableVictims(t *testing.T) {
+	// Two entries fit the cap exactly. Under that pressure, retention
+	// (ADR-0001) decides by frequency: a first-time candidate loses to
+	// the victim's own estimate and streams (BYPASS) without evicting
+	// anything; once its access history outranks the victim — the
+	// untouched entry, never the touched one — the fill stores it.
 	const (
 		valueLen = 100
 		entry    = int64(1 + valueLen + domain.EntryOverhead) // key "a"/"b"/"c"
@@ -265,22 +267,31 @@ func TestFillEvictsLeastRecentlyUsedToMakeRoom(t *testing.T) {
 	if _, stored, err := cacheFill(t, cache, "b", valueLen); err != nil || !stored {
 		t.Fatalf("fill b: stored=%t err=%v", stored, err)
 	}
-	if _, ok := cache.Lookup("a"); !ok { // a becomes the most recently used
+	if _, ok := cache.Lookup("a"); !ok { // a's second access promotes it
 		t.Fatal("lookup a: miss, want hit")
 	}
 
+	if _, stored, err := cacheFill(t, cache, "c", valueLen); err != nil || stored {
+		t.Fatalf("first-time fill c under pressure: stored=%t err=%v, want rejection", stored, err)
+	}
+	st := cache.Stats()
+	if st.Entries != 2 || st.Evictions != 0 {
+		t.Errorf("after the rejected fill: entries=%d evictions=%d, want 2/0", st.Entries, st.Evictions)
+	}
+
+	// The rejected access counted: the retry outranks the victim.
 	if _, stored, err := cacheFill(t, cache, "c", valueLen); err != nil || !stored {
-		t.Fatalf("fill c under pressure: stored=%t err=%v (want eviction to make room)", stored, err)
+		t.Fatalf("retry fill c under pressure: stored=%t err=%v (want admission)", stored, err)
 	}
 	if _, ok := cache.Lookup("b"); ok {
-		t.Error("lookup b after eviction: hit, want miss (b was the LRU tail)")
+		t.Error("lookup b after c's admission: hit, want miss (b was the untouched victim)")
 	}
 	for _, hot := range []string{"a", "c"} {
 		if _, ok := cache.Lookup(hot); !ok {
-			t.Errorf("lookup %s after eviction: miss, want hit", hot)
+			t.Errorf("lookup %s after c's admission: miss, want hit", hot)
 		}
 	}
-	st := cache.Stats()
+	st = cache.Stats()
 	if st.Entries != 2 {
 		t.Errorf("entries = %d, want 2", st.Entries)
 	}

@@ -24,6 +24,9 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v4"
+
+	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
 
 // DefaultPath is the config file probed when -c/--config is not given.
@@ -114,10 +117,10 @@ type Log struct {
 	Format string
 }
 
-// Cache mirrors the YAML `cache` section as consumed by the cache-core
-// slice (ticket 03): the hard cap, the admission cutoff, and the shard
-// count. Later cache keys (retention, fills, freshness, sweeps) extend
-// this struct with their slices.
+// Cache mirrors the YAML `cache` section: the hard cap, the admission
+// cutoff, the shard count (ticket 03), and the retention knobs of the
+// W-TinyLFU policy (ticket 04, ADR-0001). Later cache keys (fill modes,
+// freshness, sweeps) extend this struct with their slices.
 type Cache struct {
 	// MaxSize is the hard memory cap in accounted+reserved bytes,
 	// resolved from --cache-size / cache.max_size. Never overridable by
@@ -131,6 +134,21 @@ type Cache struct {
 	// Shards partitions the cache; each shard owns a cap/shards byte
 	// quota with its own lock.
 	Shards int
+
+	// WindowRatio is the window's share of each shard's quota: the
+	// small LRU that receives all new entries and absorbs bursts.
+	WindowRatio float64
+
+	// ProtectedRatio is the protected share of the main space;
+	// probation gets the rest.
+	ProtectedRatio float64
+
+	// SketchWidthBits sizes the cache-wide frequency sketch: 4 rows
+	// of 2^bits 4-bit counters, shared across the shards.
+	SketchWidthBits int
+
+	// AdmissionWeight selects the sketch increment per access.
+	AdmissionWeight domain.AdmissionWeight
 }
 
 // Load resolves the effective configuration. A non-empty path must name
@@ -205,7 +223,7 @@ func (s *scalar) UnmarshalYAML(node *yaml.Node) error {
 		return fmt.Errorf("want a scalar value, got a %s", describeNode(node))
 	}
 	switch node.Tag {
-	case "!!str", "!!int":
+	case "!!str", "!!int", "!!float":
 		*s = scalar(node.Value)
 		return nil
 	default:
@@ -226,18 +244,25 @@ func describeNode(node *yaml.Node) string {
 	}
 }
 
-// cacheFile mirrors the YAML `cache` section. The three keys shipped by
-// the cache-core slice are strict-parsed with key-named errors; keys
-// owned by later cache slices land in the inline map and are ignored
-// until their slices type them, so operator files written against the
-// full planned schema keep loading as each slice ships.
+// cacheFile mirrors the YAML `cache` section. The keys shipped by the
+// cache-core and retention slices (03, 04) are strict-parsed with
+// key-named errors; keys owned by later cache slices land in the
+// inline map and are ignored until their slices type them, so operator
+// files written against the full planned schema keep loading as each
+// slice ships.
 type cacheFile struct {
 	MaxSize      scalar `yaml:"max_size"`
 	MaxEntrySize scalar `yaml:"max_entry_size"`
 	Shards       scalar `yaml:"shards"`
 
-	// Later holds every unrecognized cache key (admission_weight,
-	// sync_fill_max, revalidate_ttl, ...), raw and unused for now.
+	// Retention (ticket 04).
+	WindowRatio     scalar `yaml:"window_ratio"`
+	ProtectedRatio  scalar `yaml:"protected_ratio"`
+	SketchWidthBits scalar `yaml:"sketch_width_bits"`
+	AdmissionWeight string `yaml:"admission_weight"`
+
+	// Later holds every unrecognized cache key (sync_fill_max,
+	// revalidate_ttl, ...), raw and unused for now.
 	Later map[string]any `yaml:",inline"`
 }
 
@@ -329,12 +354,18 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, err
 	}
 
-	// cache: the hard cap, the admission cutoff, and the shard count.
-	// Defaults sit under the file; --cache-size wins over both.
+	// cache: the hard cap, the admission cutoff, the shard count, and
+	// the retention knobs (ADR-0001). Defaults sit under the file;
+	// --cache-size wins over both.
 	cfg.Cache = Cache{
 		MaxSize:      DefaultCacheMaxSize,
 		MaxEntrySize: DefaultCacheMaxEntrySize,
 		Shards:       DefaultCacheShards,
+
+		WindowRatio:     memorycache.DefaultWindowRatio,
+		ProtectedRatio:  memorycache.DefaultProtectedRatio,
+		SketchWidthBits: memorycache.DefaultSketchWidthBits,
+		AdmissionWeight: domain.WeightHybrid,
 	}
 	if file.Cache.MaxSize != "" {
 		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
@@ -357,6 +388,39 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 				string(file.Cache.Shards), MaxCacheShards)
 		}
 		cfg.Cache.Shards = n
+	}
+	if file.Cache.WindowRatio != "" {
+		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.WindowRatio)), 64)
+		if err != nil || r <= 0 || r >= 1 {
+			return nil, fmt.Errorf("cache.window_ratio: invalid ratio %q (want 0 < ratio < 1)",
+				string(file.Cache.WindowRatio))
+		}
+		cfg.Cache.WindowRatio = r
+	}
+	if file.Cache.ProtectedRatio != "" {
+		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.ProtectedRatio)), 64)
+		if err != nil || r < 0 || r > 1 {
+			return nil, fmt.Errorf("cache.protected_ratio: invalid ratio %q (want 0..1 inclusive)",
+				string(file.Cache.ProtectedRatio))
+		}
+		cfg.Cache.ProtectedRatio = r
+	}
+	if file.Cache.SketchWidthBits != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(string(file.Cache.SketchWidthBits)))
+		if err != nil || n < memorycache.MinSketchWidthBits || n > memorycache.MaxSketchWidthBits {
+			return nil, fmt.Errorf("cache.sketch_width_bits: invalid width %q (want %d..%d)",
+				string(file.Cache.SketchWidthBits), memorycache.MinSketchWidthBits, memorycache.MaxSketchWidthBits)
+		}
+		cfg.Cache.SketchWidthBits = n
+	}
+	if file.Cache.AdmissionWeight != "" {
+		switch w := domain.AdmissionWeight(strings.TrimSpace(file.Cache.AdmissionWeight)); w {
+		case domain.WeightRequests, domain.WeightBytes, domain.WeightHybrid:
+			cfg.Cache.AdmissionWeight = w
+		default:
+			return nil, fmt.Errorf("cache.admission_weight: invalid weight %q (want requests, bytes, or hybrid)",
+				file.Cache.AdmissionWeight)
+		}
 	}
 	if cli.CacheSize != "" { // the flag wins over the file and the default
 		n, err := parseCacheSize("--cache-size", cli.CacheSize)
