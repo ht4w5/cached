@@ -259,6 +259,25 @@ func (p *wtinylfu) Victim() *domain.Entry {
 	return nil
 }
 
+// Segment reports which ordered list e lives in. An untracked entry
+// cannot occur through the shard's own flows (Insert tracks every
+// stored entry, Remove forgets every removed one); the window answer
+// keeps the report total for a caller that raced a removal.
+func (p *wtinylfu) Segment(e *domain.Entry) domain.Segment {
+	n, ok := p.nodes[e]
+	if !ok {
+		return domain.SegmentWindow
+	}
+	switch n.seg {
+	case segProbation:
+		return domain.SegmentProbation
+	case segProtected:
+		return domain.SegmentProtected
+	default:
+		return domain.SegmentWindow
+	}
+}
+
 // mainTail is the main space's own eviction candidate: the probation
 // tail, or the protected tail when probation is empty.
 func (p *wtinylfu) mainTail() *domain.Entry {

@@ -393,11 +393,11 @@ func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
 }
 
 func TestLoadAcceptsUnshippedSections(t *testing.T) {
-	// admin, autoindex, and rules belong to later feature slices, and the
-	// cache section keeps tolerating keys owned by later cache slices
-	// (revalidate_ttl is ticket 05's, sync_fill_max ticket 06's). Their
-	// keys must not break loading: the full key sets arrive with those
-	// slices, so existing operator files keep working as each one ships.
+	// Every section of the planned schema loads together: autoindex is
+	// typed since ticket 08 and admin.listen since ticket 09, while the
+	// cache and admin sections keep tolerating keys owned by later
+	// slices of their own (sweeps; admin's other future keys stay
+	// inert), so operator files keep working as each slice ships.
 	path := writeConfig(t, `
 server:
   root: /srv/mirror
@@ -429,6 +429,12 @@ rules:
 	}
 	if cfg.Cache.Shards != 64 {
 		t.Errorf("cache shards = %d, want 64", cfg.Cache.Shards)
+	}
+	if cfg.Autoindex.Mode != domain.IndexJSON {
+		t.Errorf("autoindex mode = %q, want json (typed since ticket 08)", cfg.Autoindex.Mode)
+	}
+	if cfg.Admin.Listen != "0.0.0.0:9090" {
+		t.Errorf("admin listen = %q, want 0.0.0.0:9090 (typed since ticket 09)", cfg.Admin.Listen)
 	}
 }
 
@@ -706,9 +712,8 @@ func TestCacheSizePlumbingRejectsBadValues(t *testing.T) {
 }
 
 func TestLoadNullUnshippedSectionsStillLoad(t *testing.T) {
-	// A section key left empty is legal YAML; unshipped sections must
-	// not break loading whatever shape they arrive in (as long as it is
-	// syntactically valid and, when present as a mapping, key-tolerant).
+	// A section key left empty is legal YAML; every typed section must
+	// tolerate the empty or null form of its key.
 	for _, body := range []string{
 		"cache:\n",
 		"cache: ~\n",
@@ -1122,5 +1127,99 @@ func TestLoadRulesValidationFailsFast(t *testing.T) {
 				t.Errorf("error = %q, want containing %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// TestLoadAdminSection types the admin listener address (ticket 09):
+// admin.listen hosts /healthz, /metrics, and /api/* on a second
+// listener; omitting the key disables that listener entirely.
+func TestLoadAdminSection(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+admin:
+  listen: 127.0.0.1:9090
+`)
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Admin.Listen != "127.0.0.1:9090" {
+		t.Errorf("admin listen = %q, want 127.0.0.1:9090", cfg.Admin.Listen)
+	}
+}
+
+// TestLoadAdminOmittedDisablesListener pins the disable behavior: no
+// admin.listen key means no admin listener — the effective address is
+// empty, and the runtime skips building the second server.
+func TestLoadAdminOmittedDisablesListener(t *testing.T) {
+	for _, body := range []string{
+		"server:\n  root: /srv/mirror\n",
+		"server:\n  root: /srv/mirror\nadmin:\n",
+		"server:\n  root: /srv/mirror\nadmin: ~\n",
+	} {
+		cfg, err := Load(writeConfig(t, body), CLI{})
+		if err != nil {
+			t.Fatalf("Load(%q): %v, want success", body, err)
+		}
+		if cfg.Admin.Listen != "" {
+			t.Errorf("Load(%q): admin listen = %q, want empty (listener disabled)", body, cfg.Admin.Listen)
+		}
+	}
+}
+
+// TestLoadAdminAddressIsValidated fail-fasts on a malformed address at
+// config time, naming the key.
+func TestLoadAdminAddressIsValidated(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+admin:
+  listen: "not an address"
+`)
+	_, err := Load(path, CLI{})
+	if err == nil {
+		t.Fatal("Load succeeded, want failure on the malformed admin.listen")
+	}
+	if !strings.Contains(err.Error(), "admin.listen") {
+		t.Errorf("error = %q, want naming admin.listen", err)
+	}
+}
+
+// TestLoadAdminUnixSocketAddressAccepted: the admin listener may also be
+// a Unix socket, same convention as server.listen.
+func TestLoadAdminUnixSocketAddressAccepted(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+admin:
+  listen: unix:/run/cached/admin.sock
+`)
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Admin.Listen != "unix:/run/cached/admin.sock" {
+		t.Errorf("admin listen = %q, want the unix: form accepted", cfg.Admin.Listen)
+	}
+}
+
+// TestLoadAdminUnknownKeysTolerated keeps the forward-compat contract
+// (ticket 02): keys inside admin owned by later slices load today and
+// stay inert until those slices type them.
+func TestLoadAdminUnknownKeysTolerated(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+admin:
+  listen: 127.0.0.1:9090
+  some_future_key: value
+`)
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v, want the unknown admin key tolerated", err)
+	}
+	if cfg.Admin.Listen != "127.0.0.1:9090" {
+		t.Errorf("admin listen = %q, want 127.0.0.1:9090", cfg.Admin.Listen)
 	}
 }

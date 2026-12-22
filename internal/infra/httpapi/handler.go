@@ -4,6 +4,7 @@ package httpapi
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 
@@ -72,4 +73,41 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
 	w.body += int64(n)
 	return n, err
+}
+
+// ReadFrom keeps the ResponseWriter's io.ReaderFrom fast path reachable
+// (net/http's response implements it; it is the sendfile path for
+// streamed origin files) while counting through the returned n — the
+// counters stay exact and the kernel copy stays available (ticket 03's
+// trade-off note, resolved). Without a fast path underneath, a plain
+// chunked copy counts the same bytes.
+func (w *countingWriter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		w.body += n
+		return n, err
+	}
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			wn, werr := w.ResponseWriter.Write(buf[:n])
+			total += int64(wn)
+			if werr != nil {
+				return total, werr
+			}
+			if wn < n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr == io.EOF {
+			w.body += total
+			return total, nil
+		}
+		if rerr != nil {
+			w.body += total
+			return total, rerr
+		}
+	}
 }

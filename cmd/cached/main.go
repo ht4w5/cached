@@ -149,18 +149,47 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// files, with their rules matched as path_type: dir.
 	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
 
-	srv := httpapi.New(
-		httpapi.NewHandler(files),
-		httpapi.Options{
-			ListenAddr:     cfg.Server.Listen,
-			UnixSocketMode: cfg.Server.UnixSocketMode,
-			H2C:            cfg.HTTP.H2C, // h2c (prior knowledge) + HTTP/1.1 on one listener
-			ReadTimeout:    cfg.HTTP.ReadTimeout,
-			WriteTimeout:   cfg.HTTP.WriteTimeout, // 0 = unlimited: large slow downloads must not be cut
-			IdleTimeout:    cfg.HTTP.IdleTimeout,
-			MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
-		},
-	)
+	// The process metrics (ticket 09): the middleware wrapping the
+	// main handler records each completed request's latency by
+	// decision; the admin listener's /metrics exposes it with the
+	// cache's aggregates.
+	m := httpapi.NewMetrics(cache)
+
+	servers := []app.Server{
+		httpapi.New(
+			m.Middleware(httpapi.NewHandler(files)),
+			httpapi.Options{
+				ListenAddr:     cfg.Server.Listen,
+				UnixSocketMode: cfg.Server.UnixSocketMode,
+				H2C:            cfg.HTTP.H2C, // h2c (prior knowledge) + HTTP/1.1 on one listener
+				ReadTimeout:    cfg.HTTP.ReadTimeout,
+				WriteTimeout:   cfg.HTTP.WriteTimeout, // 0 = unlimited: large slow downloads must not be cut
+				IdleTimeout:    cfg.HTTP.IdleTimeout,
+				MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
+			},
+		),
+	}
+
+	// The admin listener (ticket 09): a second server hosting /healthz,
+	// /metrics, and /api/* — omitted disables it entirely. It rises and
+	// falls with the main listener through the same lifecycle.
+	if cfg.Admin.Listen != "" {
+		servers = append(servers, httpapi.New(
+			httpapi.NewAdmin(files, cache, origin, cfg, m, log),
+			httpapi.Options{
+				ListenAddr:     cfg.Admin.Listen,
+				ReadTimeout:    cfg.HTTP.ReadTimeout,
+				WriteTimeout:   cfg.HTTP.WriteTimeout,
+				IdleTimeout:    cfg.HTTP.IdleTimeout,
+				MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
+			},
+		))
+		log.Info().Str("addr", cfg.Admin.Listen).Msg("admin listening")
+	}
+
+	// One lifecycle for every listener: bind all or nothing, serve
+	// concurrently, drain under the one shared deadline.
+	srv := app.NewMultiServer(servers...)
 
 	// Drain background loaders after the HTTP server has drained: request
 	// goroutines are the only spawners, so the loader count only falls

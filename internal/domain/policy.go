@@ -55,6 +55,11 @@ type Evictor interface {
 	// Victim returns the next entry to evict — the tail of the
 	// retention order — or nil when nothing is held.
 	Victim() *Entry
+
+	// Segment reports which ordered list e currently lives in — the
+	// retention segment (window, probation, protected) the admin dump
+	// shows. Must be called under the owning shard's lock.
+	Segment(e *Entry) Segment
 }
 
 // Policy is one shard's retention brain: admission plus the eviction

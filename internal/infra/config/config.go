@@ -5,10 +5,12 @@
 // so a malformed file aborts startup instead of silently deploying.
 //
 // The cache section is typed by the cache-core slice (ticket 03); keys
-// inside it that belong to later cache slices are captured and ignored
-// until those slices ship. Sections owned by later feature slices (admin,
-// autoindex, rules) are captured raw and must not break loading — their
-// semantics and full key sets arrive with those slices.
+// inside it that belong to later cache slices (sweeps) are captured and
+// ignored until those slices ship, and the admin section (ticket 09)
+// holds the same contract for its future keys. Every planned section —
+// server, http, log, cache, autoindex, admin, rules — is typed; unknown
+// keys outside those forward-compat maps abort startup with the
+// offending key named.
 package config
 
 import (
@@ -97,6 +99,7 @@ type Config struct {
 	Log       Log
 	Cache     Cache
 	Autoindex Autoindex
+	Admin     Admin
 
 	// Rules are the typed, validated path rules in config order
 	// (ADR-0003); the composition root compiles them into the runtime
@@ -139,6 +142,15 @@ type HTTP struct {
 type Log struct {
 	Level  string
 	Format string
+}
+
+// Admin mirrors the YAML `admin` section (ticket 09): the control
+// plane on a second listener — /healthz, /metrics, and /api/*.
+type Admin struct {
+	// Listen is the admin listener address, TCP or unix:-prefixed
+	// socket path. Empty — the key omitted — disables the admin
+	// listener and with it every admin endpoint and /metrics.
+	Listen string
 }
 
 // Cache mirrors the YAML `cache` section: the hard cap, the admission
@@ -224,21 +236,18 @@ func Load(path string, cli CLI) (*Config, error) {
 	return cfg, nil
 }
 
-// fileConfig is the YAML file shape. Sections whose semantics a slice
-// owns are typed (server, http, log, cache); later slices extend the
-// typed structs with their own keys and keep unshipped sections raw.
+// fileConfig is the YAML file shape. Every section of the planned
+// schema is typed (server, http, log, cache, autoindex, admin, rules);
+// later cache slices add their keys to cacheFile's inline map, where
+// they stay inert until their slices ship.
 type fileConfig struct {
 	Server    serverFile    `yaml:"server"`
 	HTTP      httpFile      `yaml:"http"`
 	Log       logFile       `yaml:"log"`
 	Cache     cacheFile     `yaml:"cache"`
 	Autoindex autoindexFile `yaml:"autoindex"`
+	Admin     adminFile     `yaml:"admin"`
 	Rules     []ruleFile    `yaml:"rules"`
-
-	// Sections owned by later feature slices are captured raw: their
-	// semantics and full key sets arrive with those slices, so files
-	// written against them must not break loading here.
-	Admin yaml.Node `yaml:"admin"`
 }
 
 // autoindexFile mirrors one YAML `autoindex` entry (ticket 08).
@@ -349,6 +358,15 @@ type logFile struct {
 	Format string `yaml:"format"`
 }
 
+// adminFile mirrors the YAML `admin` section. The admin slice (09)
+// types `listen`; later admin keys land in the inline map and stay
+// inert until their slices ship, per the forward-compat contract.
+type adminFile struct {
+	Listen scalar `yaml:"listen"`
+
+	Later map[string]any `yaml:",inline"`
+}
+
 // readFileConfig decodes one strict YAML document into out. The path is
 // included in parse errors so the operator knows which file is at fault.
 func readFileConfig(path string, out *fileConfig) error {
@@ -440,6 +458,16 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	}
 	if err := validateLogFormat("log.format", cfg.Log.Format); err != nil {
 		return nil, err
+	}
+
+	// admin: the control-plane listener (ticket 09) — /healthz, /metrics,
+	// and /api/* on a second listener. An omitted or empty key disables
+	// it entirely; a set address must be a valid listen form.
+	cfg.Admin = Admin{Listen: strings.TrimSpace(string(file.Admin.Listen))}
+	if cfg.Admin.Listen != "" {
+		if err := validateListen("admin.listen", cfg.Admin.Listen); err != nil {
+			return nil, err
+		}
 	}
 
 	// cache: the hard cap, the admission cutoff, the sync-fill cutoff,

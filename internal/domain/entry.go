@@ -38,6 +38,7 @@ type Entry struct {
 	hits        atomic.Int64
 	bytesServed atomic.Int64
 	validatedAt atomic.Int64 // unix nanos of the last origin validation
+	lastAccess  atomic.Int64 // unix nanos of the last HIT response (or admission)
 }
 
 // RecordHit records one completed HIT response served from this entry:
@@ -70,3 +71,13 @@ func (e *Entry) ValidatedAt() time.Time { return time.Unix(0, e.validatedAt.Load
 func ETag(modTime time.Time, size int64) string {
 	return fmt.Sprintf(`"%x-%x"`, modTime.Unix(), size)
 }
+
+// MarkAccessed records at as the entry's last access — its admission or
+// the completion of a HIT response it served. Access bookkeeping like
+// hits and bytesServed; the entry's content and identity stay immutable
+// after admission.
+func (e *Entry) MarkAccessed(at time.Time) { e.lastAccess.Store(at.UnixNano()) }
+
+// AccessedAt returns the last access time; the Unix epoch means the
+// entry was never served from (or predates this bookkeeping).
+func (e *Entry) AccessedAt() time.Time { return time.Unix(0, e.lastAccess.Load()) }
