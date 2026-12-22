@@ -1,0 +1,216 @@
+# cached
+
+`cached` is an in-memory caching HTTP file server for package mirrors — Debian apt,
+Rocky dnf, ISO images. It fronts one fixed repository directory behind nginx, listening
+on a TCP port or a Unix socket and speaking h2c (prior knowledge) and HTTP/1.1 on that
+one listener. Hot files are served from RAM under a hard, never-overridable memory cap;
+retention is W-TinyLFU-style admission (`docs/adr/0001`) with reserve-before-read
+accounting (`docs/adr/0002`); every hit is revalidated against the origin, so repo
+syncs become visible immediately; per-path rules tune caching per deployment
+(`docs/adr/0003`); and `cached` generates its own directory listings, so nginx no
+longer reads the tree.
+
+The decision vocabulary is fixed and used verbatim in the `Cached-Status` response
+header, the Prometheus labels, and the logs:
+
+- **HIT** — served from cache without touching the origin
+- **MISS** — was uncached; this request filled it
+- **BYPASS** — streamed from origin without being cached for this request
+- **STALE** — was cached; revalidation found the origin changed; this request
+  re-filled and served fresh bytes
+
+Exact definitions: [GLOSSARY.md](GLOSSARY.md).
+
+## Build
+
+Linux with Go ≥ 1.27:
+
+```bash
+go build -o cached ./cmd/cached
+```
+
+Stamp a version (shown by `-v/--version`):
+
+```bash
+go build -trimpath -ldflags "-X main.version=$(git describe --always)" -o cached ./cmd/cached
+```
+
+For containers, build a static binary and ship it on a scratch/distroless base:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --always)" -o cached ./cmd/cached
+```
+
+## Quickstart
+
+The repository root is the only required setting. A minimal config:
+
+```yaml
+# /etc/cached/config.yaml
+server:
+  root: /srv/mirror
+```
+
+Validate the configuration — including rule compilation — without serving:
+
+```bash
+cached --check-config --config /etc/cached/config.yaml
+```
+
+Run:
+
+```bash
+cached --config /etc/cached/config.yaml
+```
+
+`--config` defaults to `/etc/cached/config.yaml` when that file exists; without it,
+flags and built-in defaults apply. Precedence everywhere: **flags over config file
+over defaults**. `cached --help` lists every flag: `-c/--config`, `-l/--listen`,
+`-r/--root`, `--cache-size`, `--log-level`, `--log-format`, `--check-config`,
+`-v/--version`.
+
+Flags-only smoke test against a local directory:
+
+```bash
+cached --root /srv/mirror --cache-size 2GiB --log-format console
+curl -sD - -o /dev/null http://127.0.0.1:8080/debian/dists/stable/Release
+```
+
+Responses carry `Last-Modified`, `ETag` (size-mtime), `Accept-Ranges`, and
+`Cached-Status`, so package managers' conditional requests (`If-Modified-Since` →
+`304`) and resumed downloads (`Range`) work unmodified.
+
+## Configuration
+
+Every shipped knob is documented with its default in
+[config.example.yaml](config.example.yaml) — server (TCP or `unix:` listen), http
+(timeouts, h2c), admin, autoindex mode, the cache (hard cap, admission cutoffs,
+W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps), the ordered
+`rules[]` list, and logging. Start a deployment file from it. Values parse the human
+forms: sizes `40GiB`, durations `30s`, socket modes `0660`. Invalid values and invalid
+rules abort startup naming the offending key — `--check-config` exercises that whole
+path without serving.
+
+Rules are evaluated linearly, first match wins; conditions within one rule AND
+together; unset aspects inherit the global policy; `cache: always` overrides the
+entry-size cutoff but never the hard cap — a file that cannot fit under the cap
+streams (`BYPASS`) instead. The commented example set in `config.example.yaml` shows
+each matcher and aspect; the semantics live in `docs/adr/0003`.
+
+Config and rule changes are restart-only in v1 — restart the process (or
+`docker compose restart cached`) to pick them up. The cache is memory-only: every
+restart starts cold and re-fills from live traffic. That is accepted by design.
+
+## Putting nginx in front
+
+Two reference configs ship in [deploy/nginx/](deploy/nginx/):
+[mirror-unix.conf](deploy/nginx/mirror-unix.conf) and
+[mirror-tcp.conf](deploy/nginx/mirror-tcp.conf) — identical except the upstream block.
+
+Unix socket (recommended on-host):
+
+```yaml
+server:
+  listen: unix:/run/cached/cached.sock
+  unix_socket_mode: "0660"     # nginx's user must share the socket's group
+```
+
+TCP (keep it loopback and let nginx be the only exposure):
+
+```yaml
+server:
+  listen: 127.0.0.1:8080
+```
+
+Notes that matter:
+
+- **h2c upstreams need nginx ≥ 1.29.4** (`proxy_http_version 2`). On older nginx use
+  the HTTP/1.1 keepalive fallback shown in the configs:
+  `proxy_http_version 1.1; proxy_set_header Connection "";`. `cached` answers h2c and
+  HTTP/1.1 on the same socket, so both nginx generations work with zero server-side
+  change.
+- `proxy_buffering off` — the backend already serves from RAM; buffering would spill
+  multi-GiB ISO responses to nginx temp files on disk for no benefit.
+- A generous `proxy_read_timeout` (300s in the configs) — it fires only between two
+  successive reads, but slow multi-GiB downloads still need room.
+- The configs carry an optional commented access-log snippet recording each
+  request's `Cached-Status` as `$upstream_http_cached_status`.
+
+## Memory: three layers, tightest first
+
+1. **`cache.max_size`** — the in-process hard accounting cap. Reserve-before-read
+   accounting means no rule, file size, or concurrency can push
+   accounted+reserved bytes past it. Never overridable by anything.
+2. **`GOMEMLIMIT`** — the Go GC's soft limit, kept ~2GiB above the cap.
+3. **Container memory limit** — the cgroup hard limit: the OOM-kill boundary.
+
+Example for a 40GiB quota:
+
+```
+cache.max_size: 40GiB   <   GOMEMLIMIT=42GiB   <   container limit=48g
+```
+
+GOMEMLIMIT is soft: the GC treats it as a target and may overshoot by up to ~50%
+under bursty allocation — the container limit (layer 3) exists precisely because of
+that. [deploy/docker-compose.yml](deploy/docker-compose.yml) shows all three layers
+in one file, commented.
+
+## Admin API
+
+A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it, and
+`/metrics`, entirely):
+
+```
+GET  /healthz                  readiness: the origin root answers a stat
+GET  /metrics                  Prometheus text exposition
+GET  /api/stats                decision counters, hit ratio, byte accounting, fills, latency summary
+GET  /api/config               every effective runtime value, compiled rules included
+GET  /api/entries              retention dump: ?sort=bytes|hits|size|recent, ?limit=N (default 100)
+POST /api/refresh?path=<rel>   force revalidation — returns refreshed | refreshing | not_cached
+POST /api/evict?path=<rel>     drop one entry — {"evicted": true|false}
+POST /api/flush                drop every entry
+```
+
+Metrics are bounded-cardinality aggregates only (no per-file series):
+`cached_responses_total{decision=...}` and the per-decision
+`cached_request_duration_seconds` histograms, `cached_bytes_served_total{source=...}`,
+`cached_entries`, `cached_accounted_bytes` / `cached_reserved_bytes` (total and per
+shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
+counters, and the sweep findings `cached_reconcile_drift_total` /
+`cached_integrity_failures_total`.
+
+> **Exposure warning:** there is no authentication in v1. The design stance is a
+> private mirror VLAN. On shared hosts, bind the admin listener to loopback
+> (`127.0.0.1:9090`) or a Unix socket (`unix:/run/cached/admin.sock`) reachable only
+> by your monitor — anyone who can reach `/api/flush` can zero the cache under live
+> traffic.
+
+## Spot-checking decisions
+
+```bash
+$ curl -sD - -o /dev/null http://mirror.example.com/debian/dists/stable/Release
+HTTP/1.1 200 OK
+...
+Cached-Status: MISS
+
+$ curl -sD - -o /dev/null http://mirror.example.com/debian/dists/stable/Release
+HTTP/1.1 200 OK
+...
+Cached-Status: HIT
+```
+
+`HIT` / `MISS` / `BYPASS` / `STALE` mean exactly what [GLOSSARY.md](GLOSSARY.md) says
+they mean — a `STALE` response never serves old content. The same header is on the
+backend's own responses, so the same `curl` works against the listen address directly.
+
+## Artifacts and further reading
+
+- [config.example.yaml](config.example.yaml) — every shipped knob, commented, with
+  its default.
+- [deploy/nginx/](deploy/nginx/) — Unix-socket and TCP frontend configs.
+- [deploy/docker-compose.yml](deploy/docker-compose.yml) — reference deployment
+  built around the three-layer memory scheme.
+- [GLOSSARY.md](GLOSSARY.md) — serving decisions, freshness actions, cache
+  structure, filling.
+- [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
+  hard cap, `0003` linear first-match-wins rules.
