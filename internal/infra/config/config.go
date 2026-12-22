@@ -27,6 +27,7 @@ import (
 
 	"github.com/ht4w5/cached/internal/domain"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/rules"
 )
 
 // DefaultPath is the config file probed when -c/--config is not given.
@@ -90,6 +91,13 @@ type Config struct {
 	HTTP   HTTP
 	Log    Log
 	Cache  Cache
+
+	// Rules are the typed, validated path rules in config order
+	// (ADR-0003); the composition root compiles them into the runtime
+	// RuleSet. Load has already compile-validated them (invalid
+	// patterns abort startup), and --check-config covers that path.
+	// Empty means the global policy everywhere.
+	Rules []domain.Rule
 
 	// SourcePath is the config file actually read; empty when the
 	// effective configuration came from flags and defaults alone.
@@ -209,13 +217,38 @@ type fileConfig struct {
 	HTTP   httpFile   `yaml:"http"`
 	Log    logFile    `yaml:"log"`
 	Cache  cacheFile  `yaml:"cache"`
+	Rules  []ruleFile `yaml:"rules"`
 
 	// Sections owned by later feature slices are captured raw: their
 	// semantics and full key sets arrive with those slices, so files
 	// written against them must not break loading here.
 	Admin     yaml.Node `yaml:"admin"`
 	Autoindex yaml.Node `yaml:"autoindex"`
-	Rules     yaml.Node `yaml:"rules"`
+}
+
+// ruleFile mirrors one YAML `rules[]` entry (ticket 07, ADR-0003): a
+// match block plus the aspect overrides at the rule level. The rules
+// list is ordered — the first matching rule wins — so the slice order
+// is the operator's precedence.
+type ruleFile struct {
+	Match      matchFile `yaml:"match"`
+	Cache      string    `yaml:"cache"`
+	Revalidate scalar    `yaml:"revalidate"`
+	Fill       string    `yaml:"fill"`
+}
+
+// matchFile mirrors one YAML `match` block: conditions that AND
+// together. Sizes accept the human forms ParseSize reads ("2GiB");
+// the aspect values are validated with key-named errors.
+type matchFile struct {
+	PathExact  scalar `yaml:"path_exact"`
+	PathPrefix scalar `yaml:"path_prefix"`
+	PathSuffix scalar `yaml:"path_suffix"`
+	PathRegex  scalar `yaml:"path_regex"`
+	PathGlob   scalar `yaml:"path_glob"`
+	SizeAbove  scalar `yaml:"size_above"`
+	SizeBelow  scalar `yaml:"size_below"`
+	PathType   string `yaml:"path_type"`
 }
 
 type serverFile struct {
@@ -465,7 +498,105 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		}
 		cfg.Cache.MaxSize = n
 	}
+
+	rules, err := resolveRules(file.Rules)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Rules = rules
 	return cfg, validate(cfg)
+}
+
+// resolveRules types and validates the YAML rules (ticket 07) into
+// domain rules, then compile-validates the whole list so invalid
+// patterns abort startup with key-named errors (user story 17;
+// --check-config covers this same path). Line errors carry the rule
+// index; Compile names the pattern keys.
+func resolveRules(files []ruleFile) ([]domain.Rule, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	specs := make([]domain.Rule, len(files))
+	for i, rf := range files {
+		spec, err := resolveRule(i, rf)
+		if err != nil {
+			return nil, err
+		}
+		specs[i] = spec
+	}
+	// Compile-validate (regexes, globs, values, conditions); the
+	// compiled set itself is rebuilt by the composition root.
+	if _, err := rules.Compile(specs); err != nil {
+		return nil, err
+	}
+	return specs, nil
+}
+
+// resolveRule types one YAML rule into a domain rule with key-named
+// validation errors.
+func resolveRule(i int, rf ruleFile) (domain.Rule, error) {
+	at := fmt.Sprintf("rules[%d]", i)
+	var spec domain.Rule
+
+	m := rf.Match
+	spec.Match.PathExact = string(m.PathExact)
+	spec.Match.PathPrefix = string(m.PathPrefix)
+	spec.Match.PathSuffix = string(m.PathSuffix)
+	spec.Match.PathRegex = string(m.PathRegex)
+	spec.Match.PathGlob = string(m.PathGlob)
+	if m.SizeAbove != "" {
+		n, err := ParseSize(string(m.SizeAbove))
+		if err != nil {
+			return spec, fmt.Errorf("%s.match.size_above: %w", at, err)
+		}
+		spec.Match.SizeAbove = &n
+	}
+	if m.SizeBelow != "" {
+		n, err := ParseSize(string(m.SizeBelow))
+		if err != nil {
+			return spec, fmt.Errorf("%s.match.size_below: %w", at, err)
+		}
+		spec.Match.SizeBelow = &n
+	}
+	switch pt := strings.TrimSpace(m.PathType); pt {
+	case "":
+		// path_type defaults to any.
+	case "file", "dir", "any":
+		spec.Match.PathType = domain.PathType(pt)
+	default:
+		return spec, fmt.Errorf("%s.match.path_type: invalid value %q (want file, dir, or any)", at, m.PathType)
+	}
+
+	switch c := strings.TrimSpace(rf.Cache); c {
+	case "":
+	case "always", "never":
+		spec.Aspects.Cache = domain.CacheAspect(c)
+	default:
+		return spec, fmt.Errorf("%s.cache: invalid value %q (want always or never)", at, rf.Cache)
+	}
+
+	switch f := strings.TrimSpace(rf.Fill); f {
+	case "":
+	case "sync", "async":
+		spec.Aspects.Fill = domain.FillMode(f)
+	default:
+		return spec, fmt.Errorf("%s.fill: invalid value %q (want sync or async)", at, rf.Fill)
+	}
+
+	if rf.Revalidate != "" {
+		rv := strings.TrimSpace(string(rf.Revalidate))
+		if rv == "never" {
+			spec.Aspects.Revalidate = domain.RevalidateOverride{Set: true, Never: true}
+		} else {
+			d, err := time.ParseDuration(rv)
+			if err != nil || d < 0 {
+				return spec, fmt.Errorf("%s.revalidate: invalid value %q (want a duration like \"30s\" or never)",
+					at, string(rf.Revalidate))
+			}
+			spec.Aspects.Revalidate = domain.RevalidateOverride{Set: true, Window: d}
+		}
+	}
+	return spec, nil
 }
 
 // parseCacheSize parses one cache byte-size value with its key in every

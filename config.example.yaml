@@ -65,6 +65,42 @@ cache:
   # Later cache slices add their own keys here (sweeps). Those keys
   # are accepted but inactive until their slices ship.
 
+# Path rules (ADR-0003): evaluated LINEARLY, first match wins —
+# exceptions are expressed by ordering a more specific rule FIRST
+# (nginx-location style). Conditions within one rule's `match` block AND
+# together; unset aspects inherit the global policy; no match means the
+# global defaults. `cache: always` overrides max_entry_size but NEVER
+# max_size — a file that cannot fit under the hard cap streams (BYPASS)
+# and bumps a warn counter. Invalid rules abort startup with the
+# offending rule and key named.
+#
+# rules:
+#   - match: { path_exact: /repo/neverchanges.tar.gz }
+#     cache: always
+#     revalidate: never          # immutable: hits skip all freshness work
+#   - match: { path_prefix: /debian/dists/ }
+#     cache: always
+#     revalidate: 5s             # a per-rule freshness window
+#   - match: { path_suffix: .iso }
+#     cache: never               # pure BYPASS: no lookup, no store, no fill
+#   - match: { path_regex: '^/pool/.*\.ddeb$' }   # user-anchored
+#     cache: never
+#   - match: { path_glob: '/debian/pool/main/*' } # stdlib glob; * does not cross /
+#     fill: sync                 # wait for the read regardless of size
+#   - match: { path_prefix: /debian/, path_type: dir }
+#     revalidate: never          # freeze listing freshness (ticket 08)
+#   - match: { path_prefix: /debian/pool/, size_above: 2GiB }
+#     cache: never
+#   - match: { size_below: 64KiB }
+#     cache: always
+#     revalidate: never
+#     fill: sync                 # tiny metadata: always cached, always sync
+#
+# The aspects: cache: always | never; revalidate: <duration> | never;
+# fill: sync | async. The matchers: path_exact, path_prefix, path_suffix,
+# path_regex, path_glob, size_above, size_below, and
+# path_type: file | dir | any (listings are matched as dir).
+
 # Later feature slices add their own sections to this schema (admin,
-# autoindex, rules). Keys for those sections are already accepted in this
+# autoindex). Keys for those sections are already accepted in this
 # file; their semantics arrive with the slices that own them.

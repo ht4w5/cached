@@ -483,3 +483,25 @@ func TestSIGTERMShutsDownCleanly(t *testing.T) {
 		t.Errorf("child stderr missing listening log: %q", stderr.String())
 	}
 }
+
+func TestCheckConfigRejectsInvalidRules(t *testing.T) {
+	// User story 17 at the CLI boundary: --check-config must exercise
+	// rule compilation too — a typo'd pattern is a startup error naming
+	// the offending rule, never a silent "no rules matched" deploy.
+	repo := newCLIRepo(t)
+	path := writeMainConfig(t, "server:\n  root: "+repo+"\nrules:\n  - match: { path_regex: '^/pool/([a-' }\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-c", path, "--check-config"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("exit code = 0, want failure on the invalid rule")
+	}
+	for _, want := range []string{"rules[0]", "path_regex"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want naming %q", stderr.String(), want)
+		}
+	}
+	if strings.Contains(stdout.String(), "config OK") {
+		t.Error("stdout reported config OK despite the invalid rule")
+	}
+}

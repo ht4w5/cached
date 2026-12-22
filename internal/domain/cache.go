@@ -1,5 +1,13 @@
 package domain
 
+import "errors"
+
+// ErrCapRefused reports a forced fill (a `cache: always` rule won the
+// path, ticket 07) that cannot fit under the hard cap: the entry was
+// not stored and the caller must stream instead (BYPASS) and count the
+// warn — the cap is never overridable by anything (PLAN, two limits).
+var ErrCapRefused = errors.New("cannot fit under the hard cap")
+
 // Decision values for the Cached-Status response header, exactly as the
 // GLOSSARY fixes them: HIT, MISS, BYPASS, and (since the freshness
 // slice) STALE.
@@ -54,6 +62,15 @@ type Stats struct {
 	// once — singleflight dedupes the execution, not the requests).
 	SyncFills  int64
 	AsyncFills int64
+
+	// Rule-forced decisions (ticket 07, ADR-0003), one counter per
+	// kind: never-bypasses accumulate per streamed `cache: never`
+	// response; forced admissions, forced fills, and the hard-cap
+	// refusals of `cache: always` per executed fill.
+	RuleNeverBypasses     int64
+	RuleForcedAdmissions  int64
+	RuleForcedFills       int64
+	RuleAlwaysCapRefusals int64
 }
 
 // Cache stores whole-file entries under string keys with a hard byte
@@ -83,6 +100,15 @@ type Cache interface {
 	// last committer's entry wins, earlier bytes are released.
 	Fill(key string, f File) (*Entry, bool, error)
 
+	// FillAlways is Fill with the retention admission test waived: a
+	// `cache: always` rule forced the candidate (ticket 07), so the
+	// admission verdict is not honored — the frequency bookkeeping
+	// still records the access. The hard cap still binds (ADR-0002):
+	// a candidate that cannot fit under it reports ErrCapRefused and
+	// is not stored; the caller streams instead (BYPASS) and counts
+	// the warn.
+	FillAlways(key string, f File) (*Entry, bool, error)
+
 	// RecordHit counts one completed HIT response of bodyBytes served
 	// from e; it also accumulates the entry's own hit-path stats.
 	RecordHit(e *Entry, bodyBytes int64)
@@ -105,6 +131,13 @@ type Cache interface {
 	// coalesced group reports once — so the fill counters double as the
 	// coalescing observable for tests and metrics.
 	RecordFill(mode FillMode)
+
+	// RecordRuleDecision counts one rule-forced decision (ticket 07):
+	// never-bypasses per streamed `cache: never` response; forced
+	// admissions, forced fills, and hard-cap refusals per executed
+	// `cache: always` fill. The metrics slice (09) reads the counters
+	// from Stats.
+	RecordRuleDecision(kind RuleDecisionKind)
 
 	// Evict removes the entry stored under key, reporting whether one
 	// was present. Freshness invalidates a changed entry this way

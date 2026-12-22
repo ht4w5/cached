@@ -75,10 +75,24 @@ func TestLoadFlagsOnlyUsesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	if len(cfg.Rules) != 0 {
+		t.Errorf("rules = %d, want none (flags-only defaults)", len(cfg.Rules))
+	}
 	want := wantDefaults()
 	want.Server.Root = "/srv/mirror"
-	if *cfg != want {
-		t.Errorf("Load flags-only = %+v, want %+v", *cfg, want)
+	// Config as a whole is no longer comparable (it carries the rules
+	// slice); its sections are.
+	if cfg.Server != want.Server {
+		t.Errorf("server = %+v, want %+v", cfg.Server, want.Server)
+	}
+	if cfg.HTTP != want.HTTP {
+		t.Errorf("http = %+v, want %+v", cfg.HTTP, want.HTTP)
+	}
+	if cfg.Log != want.Log {
+		t.Errorf("log = %+v, want %+v", cfg.Log, want.Log)
+	}
+	if cfg.Cache != want.Cache {
+		t.Errorf("cache = %+v, want %+v", cfg.Cache, want.Cache)
 	}
 	if cfg.SourcePath != "" {
 		t.Errorf("SourcePath = %q, want empty (no file was read)", cfg.SourcePath)
@@ -882,5 +896,231 @@ func TestParseSize(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("ParseSize(%q) = %d, want %d", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestLoadRulesSection(t *testing.T) {
+	// The rules slice (ticket 07, ADR-0003) is typed: every matcher
+	// kind, the three aspects, and config order preserved.
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+rules:
+  - match: { path_exact: /repo/neverchanges.tar.gz }
+    cache: always
+    revalidate: never
+  - match: { path_prefix: /debian/dists/, path_type: file }
+    revalidate: 5s
+  - match: { path_suffix: .iso }
+    cache: never
+  - match: { path_regex: '^/pool/.*\.ddeb$' }
+    cache: never
+  - match: { path_glob: '/debian/pool/main/*' }
+    fill: sync
+  - match: { path_prefix: /debian/, path_type: dir }
+    revalidate: never
+  - match: { path_prefix: /debian/pool/, size_above: 2GiB }
+    cache: never
+  - match: { size_below: 64KiB, path_type: any }
+    cache: always
+    revalidate: never
+    fill: sync
+`)
+
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []domain.Rule{
+		{
+			Match: domain.MatchSpec{PathExact: "/repo/neverchanges.tar.gz"},
+			Aspects: domain.Aspects{
+				Cache:      domain.CacheAlways,
+				Revalidate: domain.RevalidateOverride{Set: true, Never: true},
+			},
+		},
+		{
+			Match: domain.MatchSpec{PathPrefix: "/debian/dists/", PathType: domain.PathTypeFile},
+			Aspects: domain.Aspects{
+				Revalidate: domain.RevalidateOverride{Set: true, Window: 5 * time.Second},
+			},
+		},
+		{
+			Match:   domain.MatchSpec{PathSuffix: ".iso"},
+			Aspects: domain.Aspects{Cache: domain.CacheNever},
+		},
+		{
+			Match:   domain.MatchSpec{PathRegex: `^/pool/.*\.ddeb$`},
+			Aspects: domain.Aspects{Cache: domain.CacheNever},
+		},
+		{
+			Match:   domain.MatchSpec{PathGlob: "/debian/pool/main/*"},
+			Aspects: domain.Aspects{Fill: domain.FillSync},
+		},
+		{
+			Match: domain.MatchSpec{PathPrefix: "/debian/", PathType: domain.PathTypeDir},
+			Aspects: domain.Aspects{
+				Revalidate: domain.RevalidateOverride{Set: true, Never: true},
+			},
+		},
+		{
+			Match: domain.MatchSpec{PathPrefix: "/debian/pool/", SizeAbove: func() *int64 {
+				n := int64(2 << 30)
+				return &n
+			}()},
+			Aspects: domain.Aspects{Cache: domain.CacheNever},
+		},
+		{
+			Match: domain.MatchSpec{SizeBelow: func() *int64 {
+				n := int64(64 << 10)
+				return &n
+			}(), PathType: domain.PathTypeAny},
+			Aspects: domain.Aspects{
+				Cache:      domain.CacheAlways,
+				Revalidate: domain.RevalidateOverride{Set: true, Never: true},
+				Fill:       domain.FillSync,
+			},
+		},
+	}
+	if len(cfg.Rules) != len(want) {
+		t.Fatalf("rules loaded = %d, want %d", len(cfg.Rules), len(want))
+	}
+	for i := range want {
+		got := cfg.Rules[i]
+		w := want[i]
+		// Size bounds are pointers; compare them by value.
+		if got.Match.SizeAbove == nil || w.Match.SizeAbove == nil {
+			if (got.Match.SizeAbove == nil) != (w.Match.SizeAbove == nil) {
+				t.Errorf("rule %d size_above = %v, want %v", i, got.Match.SizeAbove, w.Match.SizeAbove)
+			}
+		} else if *got.Match.SizeAbove != *w.Match.SizeAbove {
+			t.Errorf("rule %d size_above = %d, want %d", i, *got.Match.SizeAbove, *w.Match.SizeAbove)
+		}
+		if got.Match.SizeBelow == nil || w.Match.SizeBelow == nil {
+			if (got.Match.SizeBelow == nil) != (w.Match.SizeBelow == nil) {
+				t.Errorf("rule %d size_below = %v, want %v", i, got.Match.SizeBelow, w.Match.SizeBelow)
+			}
+		} else if *got.Match.SizeBelow != *w.Match.SizeBelow {
+			t.Errorf("rule %d size_below = %d, want %d", i, *got.Match.SizeBelow, *w.Match.SizeBelow)
+		}
+		got.Match.SizeAbove, got.Match.SizeBelow = nil, nil
+		w.Match.SizeAbove, w.Match.SizeBelow = nil, nil
+		if got != w {
+			t.Errorf("rule %d = %+v, want %+v", i, got, w)
+		}
+	}
+}
+
+func TestLoadRulesAbsentNullAndEmpty(t *testing.T) {
+	// An absent, null, or empty rules list is legal and yields no
+	// rules: the global policy everywhere.
+	for _, body := range []string{
+		"",
+		"server:\n  root: /srv/mirror\n",
+		"rules:\n",
+		"rules: ~\n",
+		"rules: []\n",
+	} {
+		cfg, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"})
+		if err != nil {
+			t.Errorf("Load(%q): %v, want success", body, err)
+			continue
+		}
+		if len(cfg.Rules) != 0 {
+			t.Errorf("Load(%q): rules = %d, want none", body, len(cfg.Rules))
+		}
+	}
+}
+
+func TestLoadRulesValidationFailsFast(t *testing.T) {
+	// User story 17: invalid rules abort startup with a clear,
+	// key-named error — never silently deploying as "no rules
+	// matched". Every malformed value names its rule and key.
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"unknown cache value",
+			"rules:\n  - match: { path_suffix: .iso }\n    cache: sometimes\n",
+			`rules[0].cache: invalid value "sometimes" (want always or never)`,
+		},
+		{
+			"unknown fill value",
+			"rules:\n  - match: { path_suffix: .iso }\n    fill: fast\n",
+			`rules[0].fill: invalid value "fast" (want sync or async)`,
+		},
+		{
+			"bad revalidate duration",
+			"rules:\n  - match: { path_suffix: .iso }\n    revalidate: 5x\n",
+			`rules[0].revalidate: invalid value "5x"`,
+		},
+		{
+			"negative revalidate duration",
+			"rules:\n  - match: { path_suffix: .iso }\n    revalidate: -5s\n",
+			`rules[0].revalidate: invalid value "-5s"`,
+		},
+		{
+			"unknown path_type",
+			"rules:\n  - match: { path_type: symlink }\n",
+			`rules[0].match.path_type: invalid value "symlink"`,
+		},
+		{
+			"bad size bound",
+			"rules:\n  - match: { size_above: bogus }\n",
+			`rules[0].match.size_above: invalid size "bogus"`,
+		},
+		{
+			"invalid regex",
+			"rules:\n  - match: { path_regex: '^/pool/([a-' }\n",
+			`rules[0].match.path_regex: invalid pattern`,
+		},
+		{
+			"invalid glob",
+			"rules:\n  - match: { path_glob: '/debian/[a-' }\n",
+			`rules[0].match.path_glob: invalid pattern`,
+		},
+		{
+			"no conditions",
+			"rules:\n  - cache: never\n",
+			`rules[0].match: no conditions given`,
+		},
+		{
+			"empty match block",
+			"rules:\n  - match: {}\n    cache: never\n",
+			`rules[0].match: no conditions given`,
+		},
+		{
+			"error names the second rule",
+			"rules:\n  - match: { path_suffix: .iso }\n  - match: { path_regex: '(' }\n",
+			"rules[1].match.path_regex",
+		},
+		{
+			"typo in a matcher key",
+			"rules:\n  - match: { path_exatc: /x }\n",
+			"field path_exatc not found",
+		},
+		{
+			"unknown aspect key",
+			"rules:\n  - match: { path_suffix: .iso }\n    cach: never\n",
+			"field cach not found",
+		},
+		{
+			"rules not a sequence",
+			"rules:\n  path_suffix: .iso\n",
+			"rules",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+			if err == nil {
+				t.Fatalf("Load succeeded, want error containing %q", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want containing %q", err, tt.want)
+			}
+		})
 	}
 }

@@ -7,6 +7,7 @@ package memorycache_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -646,5 +647,145 @@ func TestNewRejectsInvalidOptions(t *testing.T) {
 		if !bytes.Contains([]byte(err.Error()), []byte(tt.wantIn)) {
 			t.Errorf("%s: error = %q, want mentioning %q", tt.name, err, tt.wantIn)
 		}
+	}
+}
+
+func TestFillAlwaysStoresWhatAdmissionRejects(t *testing.T) {
+	// `cache: always` (ticket 07) waives the retention admission test:
+	// a first-access candidate that loses the W-TinyLFU test against
+	// the current victim — normally streamed BYPASS — is stored under
+	// FillAlways. The hard cap still binds: the entry fits, so it
+	// lands, and the sketch still records the access.
+	c := newCache(t, 11_000, 1)
+
+	// Fill the shard so new candidates face victims and the admission
+	// test: three warm entries hold 9783 accounted bytes, so a fresh
+	// 3000-byte candidate cannot fit without evicting (held+need >
+	// quota) and must beat a victim's sketch estimate — and a one-hit
+	// candidate does not.
+	for i := 0; i < 3; i++ {
+		key := fmt.Sprintf("warm%d", i)
+		if _, stored, err := c.Fill(key, newFakeFile(strings.Repeat("w", 3000))); err != nil || !stored {
+			t.Fatalf("warm fill %d: stored=%v err=%v", i, stored, err)
+		}
+	}
+
+	// A one-hit candidate loses the admission test and streams.
+	if _, stored, err := c.Fill("onehit", newFakeFile(strings.Repeat("x", 3000))); err != nil {
+		t.Fatalf("Fill: %v", err)
+	} else if stored {
+		t.Fatal("one-hit Fill stored, want the admission test to reject it")
+	}
+
+	// A forced candidate the admission test would reject is stored
+	// anyway: the verdict is waived and the entry (small enough to fit
+	// without evicting anyone) lands.
+	entry, stored, err := c.FillAlways("always.bin", newFakeFile(strings.Repeat("x", 500)))
+	if err != nil {
+		t.Fatalf("FillAlways: %v", err)
+	}
+	if !stored {
+		t.Fatal("FillAlways not stored, want the forced admission to hold")
+	}
+	if got, ok := c.Lookup("always.bin"); !ok || got != entry {
+		t.Fatal("Lookup after FillAlways missed the stored entry")
+	}
+	st := c.Stats()
+	if st.Entries != 4 {
+		t.Errorf("entries = %d, want 4 (three warm plus the forced one)", st.Entries)
+	}
+}
+
+func TestFillAlwaysNeverExceedsTheHardCap(t *testing.T) {
+	// The hard cap is never overridable (PLAN, two limits): an always
+	// file that cannot fit under it is NOT stored — FillAlways reports
+	// ErrCapRefused, releases every byte, and the caller streams
+	// BYPASS while counting the warn.
+	c := newCache(t, 2048, 1) // one shard, one quota: no entry of 3000 bytes fits
+
+	entry, stored, err := c.FillAlways("always.bin", newFakeFile(strings.Repeat("x", 3000)))
+	if entry != nil || stored {
+		t.Fatalf("FillAlways stored=%v entry=%v, want no entry", stored, entry != nil)
+	}
+	if !errors.Is(err, domain.ErrCapRefused) {
+		t.Fatalf("FillAlways err = %v, want ErrCapRefused", err)
+	}
+	st := c.Stats()
+	if st.Entries != 0 || st.AccountedBytes != 0 || st.ReservedBytes != 0 {
+		t.Errorf("cache after the refusal: entries=%d accounted=%d reserved=%d, want all 0",
+			st.Entries, st.AccountedBytes, st.ReservedBytes)
+	}
+
+	// The shard still serves afterwards: a fitting forced fill lands.
+	if _, stored, err := c.FillAlways("small.bin", newFakeFile("small")); err != nil || !stored {
+		t.Fatalf("FillAlways after the refusal: stored=%v err=%v", stored, err)
+	}
+}
+
+func TestFillAlwaysReleasesReservationOnReadError(t *testing.T) {
+	// Forced fills keep the reserve-before-read protocol (ADR-0002):
+	// a failed read releases the reservation and nothing is stored.
+	c := newCache(t, 10_000, 1)
+	f := newFakeFile(strings.Repeat("x", 3000))
+	f.errAt = 100 // the read fails partway
+
+	_, stored, err := c.FillAlways("always.bin", f)
+	if stored || err == nil {
+		t.Fatalf("FillAlways stored=%v err=%v, want a failed fill with its error", stored, err)
+	}
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("FillAlways err = %v, want the read failure", err)
+	}
+	st := c.Stats()
+	if st.Entries != 0 || st.ReservedBytes != 0 {
+		t.Errorf("cache after the failed forced fill: entries=%d reserved=%d, want 0/0",
+			st.Entries, st.ReservedBytes)
+	}
+}
+
+func TestFillAlwaysDropsEntryWhenFileGrewMidRead(t *testing.T) {
+	// A forced fill of a file that grew mid-read is dropped like any
+	// other: entries must describe bytes that are the file's.
+	c := newCache(t, 10_000, 1)
+	f := newFakeFile(strings.Repeat("x", 100))
+	f.size = 50 // stat saw 50 bytes; the file grew: the read probes and finds more
+
+	_, stored, err := c.FillAlways("always.bin", f)
+	if stored || err != nil {
+		t.Fatalf("FillAlways stored=%v err=%v, want a silent drop", stored, err)
+	}
+	st := c.Stats()
+	if st.Entries != 0 || st.ReservedBytes != 0 || st.AccountedBytes != 0 {
+		t.Errorf("cache after the grown read: entries=%d reserved=%d accounted=%d, want all 0",
+			st.Entries, st.ReservedBytes, st.AccountedBytes)
+	}
+}
+
+func TestRecordRuleDecisionAccumulatesPerKind(t *testing.T) {
+	// The rule-decision counters (ticket 07) accumulate per kind for
+	// the metrics slice (09): never-bypasses, forced admissions,
+	// forced fills, and the hard-cap refusals of `cache: always`.
+	c := newCache(t, 10_000, 1)
+
+	c.RecordRuleDecision(domain.RuleNeverBypass)
+	c.RecordRuleDecision(domain.RuleNeverBypass)
+	c.RecordRuleDecision(domain.RuleForcedAdmission)
+	c.RecordRuleDecision(domain.RuleForcedFill)
+	c.RecordRuleDecision(domain.RuleForcedFill)
+	c.RecordRuleDecision(domain.RuleForcedFill)
+	c.RecordRuleDecision(domain.RuleAlwaysCapRefusal)
+
+	st := c.Stats()
+	if st.RuleNeverBypasses != 2 {
+		t.Errorf("never-bypasses = %d, want 2", st.RuleNeverBypasses)
+	}
+	if st.RuleForcedAdmissions != 1 {
+		t.Errorf("forced admissions = %d, want 1", st.RuleForcedAdmissions)
+	}
+	if st.RuleForcedFills != 3 {
+		t.Errorf("forced fills = %d, want 3", st.RuleForcedFills)
+	}
+	if st.RuleAlwaysCapRefusals != 1 {
+		t.Errorf("always cap refusals = %d, want 1", st.RuleAlwaysCapRefusals)
 	}
 }

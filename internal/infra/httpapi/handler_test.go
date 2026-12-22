@@ -175,7 +175,7 @@ func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countin
 	}
 	// revalidateTTL 0: every hit revalidates with a cheap origin stat
 	// (ticket 05's default serving behavior under test).
-	files := app.NewFileServer(src, cache, o.maxEntrySize, o.syncFillMax, 0)
+	files := app.NewFileServer(src, cache, o.maxEntrySize, o.syncFillMax, 0, nil)
 	srv := httptest.NewServer(NewHandler(files))
 
 	// Cleanup order (LIFO): drain the loaders, then close the server.
@@ -272,7 +272,7 @@ func newGatedServer(t *testing.T, o cacheOptions, name string, firstN int) (*htt
 	}
 	// revalidateTTL 0: every hit revalidates with a cheap origin stat
 	// (ticket 05's default serving behavior under test).
-	files := app.NewFileServer(gate, cache, o.maxEntrySize, o.syncFillMax, 0)
+	files := app.NewFileServer(gate, cache, o.maxEntrySize, o.syncFillMax, 0, nil)
 	srv := httptest.NewServer(NewHandler(files))
 
 	// Cleanup order (LIFO): release the gate first so blocked handlers and
@@ -1305,7 +1305,7 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	files := app.NewFileServer(src, cache, 1<<30, 1<<30, 0)
+	files := app.NewFileServer(src, cache, 1<<30, 1<<30, 0, nil)
 	t.Cleanup(func() { drainLoaders(files) })
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)

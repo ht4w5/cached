@@ -21,6 +21,7 @@ import (
 	"github.com/ht4w5/cached/internal/infra/httpapi"
 	"github.com/ht4w5/cached/internal/infra/logging"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/rules"
 )
 
 // version is overridable at build time with
@@ -135,7 +136,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	files := app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL)
+	// Compile the path rules (ticket 07, ADR-0003) into the runtime
+	// matcher array. Load has already validated them — this builds the
+	// serving object; an empty list compiles to the no-rules set.
+	ruleSet, err := rules.Compile(cfg.Rules)
+	if err != nil {
+		fmt.Fprintln(stderr, "cached:", err)
+		return 1
+	}
+
+	files := app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet)
 
 	srv := httpapi.New(
 		httpapi.NewHandler(files),
