@@ -8,7 +8,7 @@ stance; README warning arrives with deploy artifacts).
 
 **Blocked by:** 05 (refresh semantics), 06 (fill counters), 07 (config dump incl. compiled rules).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] `admin.listen` hosts `/healthz`, `/metrics`, and `/api/*`; JSON responses; zerolog request log on the admin router
 - [x] `POST /api/refresh?path=<rel>`: cached+changed → evict + refill via the normal pipeline, returns immediately — `status: refreshed | refreshing | not_cached`; not cached → `not_cached` no-op
@@ -87,3 +87,7 @@ per-decision latency summary, `/api/config` dumps the effective config incl. com
 `/metrics` exposes bounded aggregates only (no per-file series, asserted). `gofmt`/`go vet` clean,
 `go test -race ./...` green (also with `-count=3` on the httpapi package and `-count=5` on the CLI
 child test). Seams and metric names for the ticket-10 merger recorded in `## Comments` above.
+
+## Answer
+
+Admin API + metrics merged to `spec/cached` in merge commit `8c75a80` ("merge: ticket 09 — admin API + metrics"), three-way reconciled with the already-landed ticket 08; gates green including re-run autoindex suites. Key facts: admin is a second `httpapi.Server` under `app.MultiServer` (bind all-or-nothing, shared drain); `/metrics` is a private VictoriaMetrics registry refreshed from ONE `Stats()+Usage()` snapshot per scrape (bounded cardinality asserted; `request_duration_seconds{decision=...}` via middleware); ticket 03's sendfile trade-off resolved (`countingWriter.ReadFrom` delegates to the sendfile path); pre-registered zero counters `cached_reconcile_drift_total` + `cached_integrity_failures_total` await ticket 10; refresh edge semantics (origin deleted → `not_cached`; cap-refused refill → `not_cached`) documented in `app/refresh.go`. Full metric-name list in `## Comments` above.

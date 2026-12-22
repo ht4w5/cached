@@ -9,7 +9,7 @@ don't cost a readdir sweep per request. nginx-era behaviors carry over: slash re
 **Blocked by:** 05 (freshness machinery for dir-mtime revalidation), 07 (path rules — listings are
 matched by `path_type: dir` rules).
 
-**Status:** claimed
+**Status:** resolved
 
 - [ ] `autoindex.mode: html` renders a clean human-readable listing; `json` emits nginx-`autoindex_format json`-compatible output — array of `{name, type, mtime, size}`, dirs with trailing `/`, `type: directory|file`, HTTP-date mtime, size as string with `-` for directories
 - [ ] JSON compatibility is proven against a committed golden fixture captured from real nginx output — no nginx needed in CI
@@ -20,3 +20,7 @@ matched by `path_type: dir` rules).
 - [ ] A `path_type: dir` rule demonstrably targets listings (e.g. `revalidate: never` freezes listing freshness without touching files under the prefix)
 - [ ] No listing escapes the root (same confinement as files)
 - [ ] Config key: `autoindex.mode` (html | json | off)
+
+## Answer
+
+Autoindex merged to `spec/cached` in merge commit `c8a032c` (+ fixture-tree repair `42eae14` for the untracked-empty-dir git limitation, via hidden `.gitkeep` — invisible to listings, goldens byte-identical). All checklist items done TDD-first at the HTTP seam. Key facts: JSON mode is byte-identical to real nginx 1.30.8 (golden captured locally and committed under `internal/infra/httpapi/testdata/autoindex/` with provenance README — CI needs no nginx); the ticket prose's "size as string with `-` for dirs" lost to real nginx's no-size-field-for-dirs format, arbitrated by the golden; listings flow through the same admission/accounting/singleflight machinery under `domain.ListingKey` (`\x00index:<dir>`), revalidated on dir mtime; `path_type: dir` rules verified (freeze via `revalidate: never`). Details in `## Comments` above.
