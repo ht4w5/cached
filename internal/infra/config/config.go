@@ -91,6 +91,7 @@ type Config struct {
 	HTTP   HTTP
 	Log    Log
 	Cache  Cache
+	Admin  Admin
 
 	// Rules are the typed, validated path rules in config order
 	// (ADR-0003); the composition root compiles them into the runtime
@@ -133,6 +134,15 @@ type HTTP struct {
 type Log struct {
 	Level  string
 	Format string
+}
+
+// Admin mirrors the YAML `admin` section (ticket 09): the control
+// plane on a second listener — /healthz, /metrics, and /api/*.
+type Admin struct {
+	// Listen is the admin listener address, TCP or unix:-prefixed
+	// socket path. Empty — the key omitted — disables the admin
+	// listener and with it every admin endpoint and /metrics.
+	Listen string
 }
 
 // Cache mirrors the YAML `cache` section: the hard cap, the admission
@@ -222,7 +232,7 @@ type fileConfig struct {
 	// Sections owned by later feature slices are captured raw: their
 	// semantics and full key sets arrive with those slices, so files
 	// written against them must not break loading here.
-	Admin     yaml.Node `yaml:"admin"`
+	Admin     adminFile `yaml:"admin"`
 	Autoindex yaml.Node `yaml:"autoindex"`
 }
 
@@ -329,6 +339,15 @@ type logFile struct {
 	Format string `yaml:"format"`
 }
 
+// adminFile mirrors the YAML `admin` section. The admin slice (09)
+// types `listen`; later admin keys land in the inline map and stay
+// inert until their slices ship, per the forward-compat contract.
+type adminFile struct {
+	Listen scalar `yaml:"listen"`
+
+	Later map[string]any `yaml:",inline"`
+}
+
 // readFileConfig decodes one strict YAML document into out. The path is
 // included in parse errors so the operator knows which file is at fault.
 func readFileConfig(path string, out *fileConfig) error {
@@ -409,6 +428,16 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	}
 	if err := validateLogFormat("log.format", cfg.Log.Format); err != nil {
 		return nil, err
+	}
+
+	// admin: the control-plane listener (ticket 09) — /healthz, /metrics,
+	// and /api/* on a second listener. An omitted or empty key disables
+	// it entirely; a set address must be a valid listen form.
+	cfg.Admin = Admin{Listen: strings.TrimSpace(string(file.Admin.Listen))}
+	if cfg.Admin.Listen != "" {
+		if err := validateListen("admin.listen", cfg.Admin.Listen); err != nil {
+			return nil, err
+		}
 	}
 
 	// cache: the hard cap, the admission cutoff, the sync-fill cutoff,
