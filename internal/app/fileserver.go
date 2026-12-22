@@ -122,8 +122,14 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 // stat of the origin (page-cached, ~µs) compares size and mtime against
 // the entry. A match re-arms the entry's validation timestamp and
 // reports fresh; a mismatch reports stale, and the caller evicts and
-// refills. Revalidation never opens the origin file.
+// refills. Revalidation never opens the origin file. Within the
+// revalidation window the entry's last validation is trusted and the
+// stat is skipped — bounded staleness in exchange for fewer stats on
+// very hot paths.
 func (s *FileServer) revalidate(name string, entry *domain.Entry) (bool, error) {
+	if ttl := s.revalidateWindow(name); ttl > 0 && time.Since(entry.ValidatedAt()) < ttl {
+		return true, nil // within the window: the last validation is trusted
+	}
 	st, err := s.src.Stat(name)
 	if err != nil {
 		return false, err
@@ -133,6 +139,15 @@ func (s *FileServer) revalidate(name string, entry *domain.Entry) (bool, error) 
 	}
 	entry.MarkValidated(time.Now())
 	return true, nil
+}
+
+// revalidateWindow returns how long one entry's last validation stays
+// trusted before the next hit must stat the origin again: zero (the
+// default) revalidates every hit. The per-rule `revalidate` aspect
+// (ticket 07) plugs in here — a rules-aware resolver will return the
+// matched rule's window for this key instead of the global value.
+func (s *FileServer) revalidateWindow(key string) time.Duration {
+	return s.revalidateTTL
 }
 
 // fill resolves name from the origin: over the admission cutoff it

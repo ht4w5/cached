@@ -181,6 +181,82 @@ func TestHitRevalidatesViaStatWithoutOriginRead(t *testing.T) {
 	}
 }
 
+func TestRevalidateTTLBatchesStats(t *testing.T) {
+	// A positive revalidate_ttl batches the per-hit stats: within the
+	// window one entry's last validation (its fill, or a revalidation)
+	// is trusted, so hits skip the stat entirely. A change inside the
+	// window is therefore invisible until the window expires — a
+	// legitimate HIT of the previous fill, the bounded staleness the
+	// spec prices into the knob. Once the window expires, the next hit
+	// stats, catches the change, and answers STALE with fresh bytes.
+	const ttl = 2 * time.Second
+	srv, src, _, root := newFreshnessServer(t, ttl)
+
+	resp, _ := get(t, srv, "/file.txt") // MISS; admission is a validation
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("warm-up GET Cached-Status = %q, want MISS", got)
+	}
+	if got := src.stats.Load(); got != 0 {
+		t.Fatalf("origin stats after the fill = %d, want 0 (admission stats the open handle)", got)
+	}
+
+	// Within the window: hits trust the fill's validation.
+	for i := int64(1); i <= 2; i++ {
+		resp, body := get(t, srv, "/file.txt")
+		if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+			t.Fatalf("in-window GET %d Cached-Status = %q, want HIT", i, got)
+		}
+		if string(body) != fileContent() {
+			t.Error("in-window HIT served bytes that differ from the origin content")
+		}
+		if got := src.stats.Load(); got != 0 {
+			t.Fatalf("in-window GET %d stat the origin (%d stats), want the window to batch them", i, got)
+		}
+	}
+
+	// The origin changes mid-window: the window still trusts the
+	// previous fill, so this HIT serves its bytes without a stat —
+	// bounded staleness is the knob's documented price.
+	newContent := "synced while the window was open, with a new length"
+	refile(t, root, "file.txt", newContent, fileModTime().Add(3*time.Hour))
+	resp, body := get(t, srv, "/file.txt")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("in-window GET after the change Cached-Status = %q, want HIT (the window is still trusted)", got)
+	}
+	if string(body) != fileContent() {
+		t.Error("in-window HIT after the change served neither the previous fill's bytes")
+	}
+	if got := src.stats.Load(); got != 0 {
+		t.Fatalf("in-window GET after the change stat the origin (%d stats), want 0", got)
+	}
+
+	// After the window expires, the next hit revalidates: the mismatch
+	// surfaces and the response is STALE with the fresh bytes.
+	time.Sleep(ttl + 200*time.Millisecond)
+	resp, body = get(t, srv, "/file.txt")
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Fatalf("post-window GET Cached-Status = %q, want STALE", got)
+	}
+	if string(body) != newContent {
+		t.Error("post-window GET served bytes that are not the new origin content")
+	}
+	if got := src.stats.Load(); got != 1 {
+		t.Errorf("origin stats = %d, want 1 (exactly one stat: the post-window revalidation)", got)
+	}
+
+	// The refill re-arms the window: the next hit batches again.
+	resp, body = get(t, srv, "/file.txt")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("GET after STALE Cached-Status = %q, want HIT", got)
+	}
+	if string(body) != newContent {
+		t.Error("GET after STALE served bytes that are not the new origin content")
+	}
+	if got := src.stats.Load(); got != 1 {
+		t.Errorf("origin stats = %d, want 1 (the refill re-armed the window)", got)
+	}
+}
+
 func TestDeletedCachedFileIs404(t *testing.T) {
 	// The origin is the truth: when a cached file vanishes, the entry
 	// no longer describes anything servable — the path 404s and the
