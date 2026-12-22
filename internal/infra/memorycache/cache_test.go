@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -419,6 +420,59 @@ func TestEvictRemovesEntryAndReleasesBytes(t *testing.T) {
 	}
 	if entry.Hits() != 0 {
 		t.Errorf("evicted entry hits = %d, want its recorded past untouched", entry.Hits())
+	}
+}
+
+func TestConcurrentEvictAndFillStayExact(t *testing.T) {
+	// Revalidation invalidation (Evict, from a hit that saw the origin
+	// change) races concurrent fills of the same key (misses and
+	// refills). Whatever the interleaving, accounting must stay exact
+	// once the dust settles: no leaked reservation, zero drift against
+	// a recomputation from the entries actually stored.
+	const (
+		cap    = 8192
+		shards = 4
+		rounds = 200
+	)
+	cache := newCache(t, cap, shards)
+	keys := []string{"repomd.xml", "Release", "Packages.xz", "file.iso"}
+	content := strings.Repeat("x", 100)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				key := keys[(w+i)%len(keys)]
+				switch i % 3 {
+				case 0:
+					_, _, _ = cache.Fill(key, newFakeFile(content))
+				case 1:
+					cache.Evict(key)
+				case 2:
+					cache.Lookup(key)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	st := cache.Stats()
+	if st.ReservedBytes != 0 {
+		t.Errorf("reserved bytes = %d, want 0 (no fill was in flight at the end)", st.ReservedBytes)
+	}
+	if st.AccountedBytes+st.ReservedBytes > cap {
+		t.Errorf("accounted+reserved = %d exceeds the cap %d", st.AccountedBytes+st.ReservedBytes, cap)
+	}
+	var wantAccounted int64
+	for _, key := range keys {
+		if e, ok := cache.Lookup(key); ok {
+			wantAccounted += accountedBytes(key, int64(len(e.Bytes)))
+		}
+	}
+	if st.AccountedBytes != wantAccounted {
+		t.Errorf("accounted bytes = %d, want the recomputed %d (zero drift)", st.AccountedBytes, wantAccounted)
 	}
 }
 
