@@ -8,7 +8,7 @@ drive everything in this slice (YAML arrives in 02).
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `cached -r <repo> -l 127.0.0.1:8080` serves files: plain GET, `Range: bytes=0-99`, `If-Modified-Since` → 304, and HEAD all behave correctly; responses carry `Last-Modified`, `ETag` (size-mtime), `Accept-Ranges`
 - [ ] h2c (prior knowledge) and HTTP/1.1 are both answered on the same listener, using native `net/http` protocol selection (the deprecated `golang.org/x/net/http2/h2c` wrapper is not used)
