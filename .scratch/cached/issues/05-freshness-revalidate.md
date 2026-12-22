@@ -7,7 +7,7 @@ revalidation TTL batches the stats for very high QPS at the cost of bounded stal
 
 **Blocked by:** 03 (cache core).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Modifying a cached file (size or mtime) → next GET responds `Cached-Status: STALE` with the new bytes; the GET after that is `HIT`
 - [ ] Unchanged files revalidate via stat only — no origin read, bytes served from RAM

@@ -8,7 +8,7 @@ weightable (requests / bytes / hybrid) so hot multi-GiB ISOs rank above their re
 
 **Blocked by:** 03 (cache core).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Count-min sketch (4 rows, 4-bit counters, configurable width) with periodic halving so old popularity ages out
 - [ ] Window LRU (≈1% of capacity) receives all new entries and absorbs bursts

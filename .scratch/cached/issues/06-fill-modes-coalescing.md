@@ -8,7 +8,7 @@ the client already got its streamed copy, so nothing breaks.
 
 **Blocked by:** 03 (cache core).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Small misses (≤ `cache.sync_fill_max`, default 4MiB) fill synchronously: the request waits milliseconds and is then served from RAM (`MISS`)
 - [ ] Large misses stream immediately (`BYPASS`) with first-byte latency ≈ file open, not full read; a background loader fills the entry; a subsequent GET is `HIT`
