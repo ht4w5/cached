@@ -242,6 +242,115 @@ func TestLoadRootFlagBeatsYAMLRoot(t *testing.T) {
 	}
 }
 
+func TestLoadHTTPSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, `
+http:
+  h2c: false
+  read_timeout: 1m30s
+  write_timeout: 0s
+  idle_timeout: 5m
+  max_header_bytes: 64KiB
+  shutdown_timeout: 10s
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	http := cfg.HTTP
+	if http.H2C {
+		t.Error("h2c = true, want the file's false")
+	}
+	if http.ReadTimeout != 90*time.Second {
+		t.Errorf("read timeout = %v, want 1m30s", http.ReadTimeout)
+	}
+	if http.WriteTimeout != 0 {
+		t.Errorf("write timeout = %v, want 0 (unlimited)", http.WriteTimeout)
+	}
+	if http.IdleTimeout != 5*time.Minute {
+		t.Errorf("idle timeout = %v, want 5m", http.IdleTimeout)
+	}
+	if http.MaxHeaderBytes != 64<<10 {
+		t.Errorf("max header bytes = %d, want 64KiB", http.MaxHeaderBytes)
+	}
+	if http.ShutdownTimeout != 10*time.Second {
+		t.Errorf("shutdown timeout = %v, want 10s", http.ShutdownTimeout)
+	}
+}
+
+func TestLoadHTTPSectionPartialFillsDefaults(t *testing.T) {
+	path := writeConfig(t, "http:\n  max_header_bytes: 2048\n") // plain byte integer
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.HTTP.MaxHeaderBytes != 2048 {
+		t.Errorf("max header bytes = %d, want 2048", cfg.HTTP.MaxHeaderBytes)
+	}
+	if !cfg.HTTP.H2C {
+		t.Error("h2c = false, want default true when the key is omitted")
+	}
+	if cfg.HTTP.ReadTimeout != DefaultReadTimeout {
+		t.Errorf("read timeout = %v, want default %v", cfg.HTTP.ReadTimeout, DefaultReadTimeout)
+	}
+	if cfg.HTTP.ShutdownTimeout != DefaultShutdownTimeout {
+		t.Errorf("shutdown timeout = %v, want default %v", cfg.HTTP.ShutdownTimeout, DefaultShutdownTimeout)
+	}
+}
+
+func TestLoadMalformedHTTPValuesFailWithKeyNames(t *testing.T) {
+	tests := []struct {
+		body string
+		want string
+	}{
+		{
+			"http:\n  read_timeout: x\n",
+			`http.read_timeout: invalid duration "x"`,
+		},
+		{
+			"http:\n  read_timeout: 30\n", // bare integers are not Go durations
+			`http.read_timeout: invalid duration "30"`,
+		},
+		{
+			"http:\n  write_timeout: -1s\n",
+			"http.write_timeout: must not be negative",
+		},
+		{
+			"http:\n  max_header_bytes: 16XiB\n",
+			`http.max_header_bytes: invalid size "16XiB"`,
+		},
+		{
+			"http:\n  max_header_bytes: -2048\n",
+			`http.max_header_bytes: invalid size "-2048"`,
+		},
+		{
+			"http:\n  idle_timeout: sometime\n",
+			`http.idle_timeout: invalid duration "sometime"`,
+		},
+		{
+			// Wrong node kinds are rejected by the YAML layer with the
+			// offending line (the unmarshaler only sees the value, not the
+			// key); the parse pass owns key-named messages.
+			"http:\n  shutdown_timeout: [1, 2]\n",
+			"line 2: want a scalar value, got a sequence",
+		},
+		{
+			"http:\n  h2c: maybe\n",
+			"line 2: cannot construct !!str `maybe` into bool",
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
+	}
+}
+
 func TestParseSize(t *testing.T) {
 	const gib = 1 << 30
 	tests := []struct {

@@ -131,12 +131,22 @@ func Load(path string, cli CLI) (*Config, error) {
 // slice owns are typed; later slices extend it with their own sections.
 type fileConfig struct {
 	Server serverFile `yaml:"server"`
+	HTTP   httpFile   `yaml:"http"`
 }
 
 type serverFile struct {
 	Listen         string `yaml:"listen"`
 	Root           string `yaml:"root"`
 	UnixSocketMode scalar `yaml:"unix_socket_mode"`
+}
+
+type httpFile struct {
+	H2C             *bool  `yaml:"h2c"`
+	ReadTimeout     scalar `yaml:"read_timeout"`
+	WriteTimeout    scalar `yaml:"write_timeout"`
+	IdleTimeout     scalar `yaml:"idle_timeout"`
+	MaxHeaderBytes  scalar `yaml:"max_header_bytes"`
+	ShutdownTimeout scalar `yaml:"shutdown_timeout"`
 }
 
 // scalar captures a YAML scalar of string or int tag as raw text, so
@@ -147,14 +157,15 @@ type scalar string
 
 func (s *scalar) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.ScalarNode {
-		return fmt.Errorf("line %d: want a scalar value, got a %s", node.Line, describeNode(node))
+		// The decoder prefixes the line, so no location is needed here.
+		return fmt.Errorf("want a scalar value, got a %s", describeNode(node))
 	}
 	switch node.Tag {
 	case "!!str", "!!int":
 		*s = scalar(node.Value)
 		return nil
 	default:
-		return fmt.Errorf("line %d: invalid value %q", node.Line, node.Value)
+		return fmt.Errorf("invalid value %q", node.Value)
 	}
 }
 
@@ -220,7 +231,47 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		}
 		cfg.Server.UnixSocketMode = mode
 	}
+
+	if file.HTTP.H2C != nil { // absent keeps the default; explicit false is honored
+		cfg.HTTP.H2C = *file.HTTP.H2C
+	}
+	if err := applyDuration("http.read_timeout", file.HTTP.ReadTimeout, &cfg.HTTP.ReadTimeout); err != nil {
+		return nil, err
+	}
+	if err := applyDuration("http.write_timeout", file.HTTP.WriteTimeout, &cfg.HTTP.WriteTimeout); err != nil {
+		return nil, err
+	}
+	if err := applyDuration("http.idle_timeout", file.HTTP.IdleTimeout, &cfg.HTTP.IdleTimeout); err != nil {
+		return nil, err
+	}
+	if err := applyDuration("http.shutdown_timeout", file.HTTP.ShutdownTimeout, &cfg.HTTP.ShutdownTimeout); err != nil {
+		return nil, err
+	}
+	if file.HTTP.MaxHeaderBytes != "" {
+		n, err := ParseSize(string(file.HTTP.MaxHeaderBytes))
+		if err != nil {
+			return nil, fmt.Errorf("http.max_header_bytes: %w", err)
+		}
+		cfg.HTTP.MaxHeaderBytes = int(n)
+	}
 	return cfg, validate(cfg)
+}
+
+// applyDuration parses one Go duration string onto dst when set. Zero is
+// meaningful (write_timeout: 0s = unlimited), negatives are not.
+func applyDuration(key string, raw scalar, dst *time.Duration) error {
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(string(raw))
+	if err != nil {
+		return fmt.Errorf("%s: invalid duration %q (want e.g. \"30s\", \"1m30s\")", key, string(raw))
+	}
+	if d < 0 {
+		return fmt.Errorf("%s: must not be negative (got %q)", key, string(raw))
+	}
+	*dst = d
+	return nil
 }
 
 // parseMode reads an octal file mode like "0660". Values above 0777
