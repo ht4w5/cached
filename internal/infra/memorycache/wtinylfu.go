@@ -72,6 +72,9 @@ func resolveRetention(o Options) (retentionOptions, error) {
 	default:
 		return ro, fmt.Errorf("cache admission_weight must be requests, bytes, or hybrid (got %q)", o.AdmissionWeight)
 	}
+	// The configured width sizes the cache-wide sketch; the per-shard
+	// sketches share it (each shard sees about 1/shards of the keys).
+	ro.sketchWidthBits = sketchWidthFor(ro.sketchWidthBits, o.Shards)
 	return ro, nil
 }
 
