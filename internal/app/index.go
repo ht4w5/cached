@@ -427,10 +427,14 @@ func writeJSONString(b *bytes.Buffer, s string) {
 // renderHTMLListing is the human listing (autoindex.mode: html): a
 // clean page in the service's own minimal styling — no nginx
 // byte-compatibility is attempted or wanted; only human consumers are
-// expected. Directory rows link to the slash form; file rows to the
-// file itself.
+// expected. Rows link RELATIVE to the listing (nginx's behavior, and
+// correct behind any proxy prefix): directory rows to the slash form,
+// file rows to the file itself.
 func renderHTMLListing(name string, entries []listingEntry) []byte {
 	dirPath := "/" + strings.TrimPrefix(name, "/")
+	if dirPath != "/" {
+		dirPath += "/" // listings are the slash form
+	}
 	var b bytes.Buffer
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
 	b.WriteString("<title>Index of ")
@@ -450,7 +454,7 @@ func renderHTMLListing(name string, entries []listingEntry) []byte {
 		if e.isDir {
 			suffix = "/"
 		}
-		href := (&url.URL{Path: dirPath + "/" + e.name + suffix}).String()
+		href := (&url.URL{Path: e.name + suffix}).String()
 		size := "-"
 		if !e.isDir && !e.other {
 			size = strconv.FormatInt(e.size, 10)
@@ -462,7 +466,7 @@ func renderHTMLListing(name string, entries []listingEntry) []byte {
 		b.WriteString("</a></td><td class=\"size\">")
 		b.WriteString(size)
 		b.WriteString("</td><td>")
-		b.WriteString(e.modTime.Format("02-Jan-2006 15:04"))
+		b.WriteString(e.modTime.UTC().Format("02-Jan-2006 15:04"))
 		b.WriteString("</td></tr>\n")
 	}
 	b.WriteString("</table>\n</body>\n</html>\n")

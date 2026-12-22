@@ -9,11 +9,13 @@
 package httpapi
 
 import (
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,31 +110,48 @@ func (s *listingCountingSource) ReadDir(name string) ([]fs.DirEntry, error) {
 	return s.FileSource.ReadDir(name)
 }
 
-// newAutoindexServer starts the real handler with autoindex enabled in
-// the given mode, over root (the committed fixture copy when empty),
-// with the given compiled rules and a ReadDir-counting origin.
-func newAutoindexServer(t *testing.T, mode domain.IndexMode, specs []domain.Rule, root string) (*httptest.Server, *listingCountingSource, *memorycache.Cache) {
+// indexServerOptions tunes the autoindex test server. Zero values
+// take the defaults over the committed fixture copy.
+type indexServerOptions struct {
+	mode         domain.IndexMode
+	specs        []domain.Rule
+	root         string // empty: a copy of the committed fixture tree
+	cap          int64  // 0: 1MiB
+	maxEntrySize int64  // 0: 1GiB
+}
+
+// newAutoindexServer starts the real handler with autoindex enabled
+// in the given mode, over the chosen root (the committed fixture copy
+// when empty), with the given compiled rules and a ReadDir-counting
+// origin.
+func newAutoindexServer(t *testing.T, o indexServerOptions) (*httptest.Server, *listingCountingSource, *memorycache.Cache) {
 	t.Helper()
-	if root == "" {
-		root = copyFixtureRepo(t)
+	if o.root == "" {
+		o.root = copyFixtureRepo(t)
 	}
-	origin, err := fsorigin.New(root)
+	if o.cap == 0 {
+		o.cap = 1 << 20
+	}
+	if o.maxEntrySize == 0 {
+		o.maxEntrySize = 1 << 30
+	}
+	origin, err := fsorigin.New(o.root)
 	if err != nil {
 		t.Fatalf("fsorigin.New: %v", err)
 	}
 	t.Cleanup(func() { origin.Close() })
 	src := &listingCountingSource{FileSource: origin}
-	ruleSet, err := rules.Compile(specs)
+	ruleSet, err := rules.Compile(o.specs)
 	if err != nil {
 		t.Fatalf("rules.Compile: %v", err)
 	}
-	cache, err := memorycache.New(memorycache.Options{Cap: 1 << 20, Shards: 32})
+	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: 32})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
 	// revalidateTTL 0: every hit revalidates with a cheap origin stat,
 	// so listing freshness is observable per request.
-	files := app.NewFileServerWithAutoIndex(src, cache, 1<<30, 1<<30, 0, ruleSet, mode)
+	files := app.NewFileServerWithAutoIndex(src, cache, o.maxEntrySize, 1<<30, 0, ruleSet, o.mode)
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { drainLoaders(files) })
@@ -153,7 +172,7 @@ func TestAutoindexOffDirectoryRequestsAre404(t *testing.T) {
 	// With listings disabled a directory request is the pre-autoindex
 	// 404 — both the slash form and the slash-less one — while the
 	// files under the tree keep serving.
-	srv, _, _ := newAutoindexServer(t, domain.IndexOff, nil, "")
+	srv, _, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexOff})
 	for _, p := range []string{"/dists/", "/dists", "/empty/", "/"} {
 		resp, _ := get(t, srv, p)
 		if resp.StatusCode != http.StatusNotFound {
@@ -176,7 +195,7 @@ func TestAutoindexJSONMatchesNginxGolden(t *testing.T) {
 	// testdata/autoindex/README.md). The empty directory pins the
 	// degenerate body. Headers follow the body: application/json and
 	// the serving decision in Cached-Status.
-	srv, src, _ := newAutoindexServer(t, domain.IndexJSON, nil, "")
+	srv, src, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexJSON})
 
 	resp, body := get(t, srv, "/")
 	if resp.StatusCode != http.StatusOK {
@@ -211,5 +230,453 @@ func TestAutoindexJSONMatchesNginxGolden(t *testing.T) {
 	}
 	if want := golden(t, "root-golden.json"); string(body) != string(want) {
 		t.Errorf("HIT listing differs from the nginx golden:\n got: %q\nwant: %q", body, want)
+	}
+}
+
+func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
+	// html mode is the human page: names present, directories linked
+	// with their trailing slash, the dotfile hidden, and the
+	// text/html content type — asserted loosely, since no byte
+	// compatibility with nginx is wanted here.
+	srv, src, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexHTML})
+
+	resp, body := get(t, srv, "/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", resp.StatusCode)
+	}
+	page := string(body)
+	for _, name := range []string{"dists/", "empty/", "pool/", "Zebra.txt", "apple.txt"} {
+		if !strings.Contains(page, ">"+name+"<") {
+			t.Errorf("html listing missing the row %q:\n%s", name, page)
+		}
+	}
+	if strings.Contains(page, ".mirror-secret") {
+		t.Errorf("html listing leaks the dotfile:\n%s", page)
+	}
+	if !strings.Contains(page, `href="dists/"`) {
+		t.Errorf("html listing does not link directories with the slash form:\n%s", page)
+	}
+	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+		t.Errorf("Content-Type = %q, want text/html", got)
+	}
+	if got := src.readdirs.Load(); got != 1 {
+		t.Errorf("origin readdirs = %d, want 1 (the listing render)", got)
+	}
+
+	// The repeat GET is a HIT of the same page.
+	resp, body = get(t, srv, "/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("second listing GET Cached-Status = %q, want HIT", got)
+	}
+	if string(body) != page {
+		t.Errorf("HIT listing differs from the MISS page:\n%s", body)
+	}
+}
+
+func TestAutoindexRedirectsDirWithoutTrailingSlash(t *testing.T) {
+	// nginx-era behavior in both listing modes: the slash-less form of
+	// a directory 301-redirects to the slash form, with the query
+	// riding along; the redirect target then lists.
+	for _, mode := range []domain.IndexMode{domain.IndexHTML, domain.IndexJSON} {
+		t.Run(string(mode), func(t *testing.T) {
+			srv, _, _ := newAutoindexServer(t, indexServerOptions{mode: mode})
+
+			noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}
+			resp, err := noRedirect.Get(srv.URL + "/dists?style=list")
+			if err != nil {
+				t.Fatalf("GET /dists: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusMovedPermanently {
+				t.Fatalf("GET /dists: status = %d, want 301", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Location"); got != "/dists/?style=list" {
+				t.Errorf("Location = %q, want /dists/?style=list", got)
+			}
+
+			// Following the redirect serves the listing.
+			resp, body := get(t, srv, "/dists")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("followed GET /dists: status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Request.URL.Path; got != "/dists/" {
+				t.Errorf("followed GET landed on %q, want /dists/", got)
+			}
+			page := string(body)
+			if mode == domain.IndexJSON {
+				if !strings.Contains(page, `"name":"stable"`) {
+					t.Errorf("json listing of /dists/ missing stable/:\n%s", page)
+				}
+			} else if !strings.Contains(page, ">stable/<") {
+				t.Errorf("html listing of /dists/ missing stable/:\n%s", page)
+			}
+
+			// The root keeps its listing; a file's slash-less request
+			// keeps serving the file, no redirect.
+			resp, body = get(t, srv, "/apple.txt")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /apple.txt: status = %d, want 200 (files never redirect)", resp.StatusCode)
+			}
+			if string(body) != "an apple a day\n" {
+				t.Errorf("file body = %q, want the origin bytes", body)
+			}
+		})
+	}
+}
+
+func TestAutoindexDotfileHiddenFromListingButServedDirectly(t *testing.T) {
+	// nginx behavior, explicitly: dotfiles never appear in listings,
+	// yet a direct GET still serves them.
+	for _, mode := range []domain.IndexMode{domain.IndexHTML, domain.IndexJSON} {
+		t.Run(string(mode), func(t *testing.T) {
+			srv, _, _ := newAutoindexServer(t, indexServerOptions{mode: mode})
+			_, body := get(t, srv, "/")
+			if strings.Contains(string(body), ".mirror-secret") {
+				t.Errorf("%s listing leaks the dotfile:\n%s", mode, body)
+			}
+			resp, body := get(t, srv, "/.mirror-secret")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /.mirror-secret: status = %d, want 200", resp.StatusCode)
+			}
+			if string(body) != "operator secret\n" {
+				t.Errorf("dotfile body = %q, want the origin bytes", body)
+			}
+		})
+	}
+}
+
+func TestListingIsCachedAndRevalidatedOnDirMtime(t *testing.T) {
+	// The ticket's machinery contract, end to end: a listing is
+	// generated once (one ReadDir, zero opens) and stored as an entry;
+	// repeat GETs are HITs whose validators are the directory's own
+	// mtime; conditional requests work like on files (ServeContent
+	// over the entry); and the listing refreshes exactly when the
+	// directory's mtime moves — an added or removed file bumps it, an
+	// in-place file edit does not (the spec's accepted cosmetic lag:
+	// the row inside a listing may lag, the file GET is always
+	// correct).
+	root := copyFixtureRepo(t)
+	srv, src, cache := newAutoindexServer(t, indexServerOptions{mode: domain.IndexJSON, root: root})
+	poolMTime := fixtureMtimes["pool"]
+
+	resp, body := get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("first listing GET Cached-Status = %q, want MISS", got)
+	}
+	if got := resp.Header.Get("Last-Modified"); got != poolMTime.UTC().Format(http.TimeFormat) {
+		t.Errorf("Last-Modified = %q, want the directory mtime %q", got, poolMTime.UTC().Format(http.TimeFormat))
+	}
+	if got, want := resp.Header.Get("ETag"), fmt.Sprintf(`"%x-%x"`, poolMTime.Unix(), int64(len(body))); got != want {
+		t.Errorf("ETag = %q, want %q (directory mtime and listing size)", got, want)
+	}
+	if got := src.readdirs.Load(); got != 1 {
+		t.Fatalf("origin readdirs = %d, want 1 (the render)", got)
+	}
+	if got := src.opens.Load(); got != 0 {
+		t.Fatalf("origin opens = %d, want 0 (listings never open a handle)", got)
+	}
+	if st := cache.Stats(); st.Entries != 1 || st.SyncFills != 1 {
+		t.Fatalf("cache entries=%d syncFills=%d, want 1/1 (the listing fill)", st.Entries, st.SyncFills)
+	}
+
+	// The repeat GET is a HIT of the same bytes with no new sweep; the
+	// revalidation is one cheap directory stat.
+	resp, body2 := get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("second listing GET Cached-Status = %q, want HIT", got)
+	}
+	if string(body2) != string(body) {
+		t.Error("HIT listing differs from the stored bytes")
+	}
+	if got := src.readdirs.Load(); got != 1 {
+		t.Errorf("origin readdirs = %d, want 1 (the listing was served from RAM)", got)
+	}
+	if got, want := src.stats.Load(), int64(2); got != want { // the fill's stat plus the revalidation stat
+		t.Errorf("origin stats = %d, want %d", got, want)
+	}
+
+	// A conditional GET against the listing's ETag is a 304, like on
+	// files.
+	req, _ := http.NewRequest("GET", srv.URL+"/pool/", nil)
+	req.Header.Set("If-None-Match", resp.Header.Get("ETag"))
+	cresp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("conditional GET: %v", err)
+	}
+	cresp.Body.Close()
+	if cresp.StatusCode != http.StatusNotModified {
+		t.Errorf("conditional GET status = %d, want 304", cresp.StatusCode)
+	}
+
+	// A file added to the directory bumps the directory's mtime: the
+	// next GET is STALE and answers with a fresh listing.
+	if err := os.WriteFile(filepath.Join(root, "pool", "added.deb"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Fatalf("GET after add Cached-Status = %q, want STALE", got)
+	}
+	if !strings.Contains(string(body), `"name":"added.deb"`) {
+		t.Errorf("STALE listing does not name the added file:\n%s", body)
+	}
+	if got := src.readdirs.Load(); got != 2 {
+		t.Errorf("origin readdirs = %d, want 2 (the re-render)", got)
+	}
+	if st := cache.Stats(); st.Stales != 1 {
+		t.Errorf("stales = %d, want 1", st.Stales)
+	}
+
+	// Removing it bumps the mtime again: another STALE, the name gone.
+	if err := os.Remove(filepath.Join(root, "pool", "added.deb")); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Fatalf("GET after remove Cached-Status = %q, want STALE", got)
+	}
+	if strings.Contains(string(body), `"name":"added.deb"`) {
+		t.Errorf("listing still names the removed file:\n%s", body)
+	}
+
+	// An in-place edit of a listed file does NOT move the directory's
+	// mtime: the listing answers HIT with its cached row (cosmetic lag
+	// by design), while the file's own GET refreshes (STALE). Warm both
+	// the root listing and the file first so the HIT/STALE below answer
+	// cached entries.
+	resp, body = get(t, srv, "/")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("root warm-up Cached-Status = %q, want MISS", got)
+	}
+	rootAfterWarm := string(body)
+	resp, _ = get(t, srv, "/apple.txt")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("apple warm-up Cached-Status = %q, want MISS", got)
+	}
+	apple := filepath.Join(root, "apple.txt")
+	if err := os.WriteFile(apple, []byte("an apple a day, extended\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = get(t, srv, "/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("root listing after an in-place edit Cached-Status = %q, want HIT (dir mtime unchanged)", got)
+	}
+	if string(body) != rootAfterWarm {
+		t.Errorf("root listing changed without a directory change:\n%s", body)
+	}
+	resp, _ = get(t, srv, "/apple.txt")
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Errorf("edited file GET Cached-Status = %q, want STALE (file GETs are always correct)", got)
+	}
+}
+
+func TestDirRuleRevalidateNeverFreezesListingFreshness(t *testing.T) {
+	// A `path_type: dir` rule demonstrably targets listings: with
+	// `revalidate: never` the frozen listing answers HIT without even
+	// the directory stat — after the tree under it changed — while
+	// the files under the same prefix keep their per-hit freshness.
+	root := copyFixtureRepo(t)
+	srv, src, _ := newAutoindexServer(t, indexServerOptions{
+		mode: domain.IndexJSON,
+		root: root,
+		specs: []domain.Rule{{Match: domain.MatchSpec{PathPrefix: "/dists/", PathType: domain.PathTypeDir},
+			Aspects: domain.Aspects{Revalidate: domain.RevalidateOverride{Set: true, Never: true}}}},
+	})
+
+	resp, body := get(t, srv, "/dists/")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("warm-up GET Cached-Status = %q, want MISS", got)
+	}
+	if !strings.Contains(string(body), `"name":"stable"`) {
+		t.Fatalf("warm-up listing does not name stable/:\n%s", body)
+	}
+	statsAfterWarm, readdirsAfterWarm := src.stats.Load(), src.readdirs.Load()
+
+	// The tree under the frozen listing changes (a new file bumps the
+	// directory mtime); the listing never notices — no stat, no sweep.
+	if err := os.WriteFile(filepath.Join(root, "dists", "frozen-out.deb"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = get(t, srv, "/dists/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("frozen listing GET Cached-Status = %q, want HIT", got)
+	}
+	if strings.Contains(string(body), `"name":"frozen-out.deb"`) {
+		t.Errorf("frozen listing picked up the change it promised to ignore:\n%s", body)
+	}
+	if got := src.stats.Load(); got != statsAfterWarm {
+		t.Errorf("origin stats = %d, want %d (never revalidates skips even the dir stat)", got, statsAfterWarm)
+	}
+	if got := src.readdirs.Load(); got != readdirsAfterWarm {
+		t.Errorf("origin readdirs = %d, want %d (no re-render)", got, readdirsAfterWarm)
+	}
+
+	// The files under the same prefix keep the global freshness
+	// policy: warm, mutate in place, and the next GET is STALE with
+	// the fresh bytes.
+	resp, _ = get(t, srv, "/dists/stable/Release")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("file warm-up Cached-Status = %q, want MISS", got)
+	}
+	if err := os.WriteFile(filepath.Join(root, "dists", "stable", "Release"), []byte("post-sync Release body\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp, body = get(t, srv, "/dists/stable/Release")
+	if got := resp.Header.Get("Cached-Status"); got != "STALE" {
+		t.Fatalf("file GET after edit Cached-Status = %q, want STALE (files are never frozen)", got)
+	}
+	if string(body) != "post-sync Release body\n" {
+		t.Errorf("file GET served %q, want the fresh origin bytes", body)
+	}
+
+	// The rule's `path_type: dir` is what aims it: the /pool/ listing
+	// keeps per-hit revalidation — its directory stat runs on every
+	// GET (the global TTL is 0).
+	resp, _ = get(t, srv, "/pool/") // MISS
+	statsAfterPool := src.stats.Load()
+	resp, _ = get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("/pool/ GET Cached-Status = %q, want HIT", got)
+	}
+	if got := src.stats.Load(); got != statsAfterPool+1 {
+		t.Errorf("origin stats = %d, want %d (unfrozen listings revalidate)", got, statsAfterPool+1)
+	}
+}
+
+func TestDirRuleCacheNeverRegeneratesPerRequest(t *testing.T) {
+	// A `cache: never` rule on listings is the pure-BYPASS listing:
+	// every request sweeps the directory, nothing is stored, and the
+	// response still describes the directory state it rendered.
+	srv, src, cache := newAutoindexServer(t, indexServerOptions{
+		mode: domain.IndexJSON,
+		specs: []domain.Rule{{
+			Match:   domain.MatchSpec{PathPrefix: "/pool/", PathType: domain.PathTypeDir},
+			Aspects: domain.Aspects{Cache: domain.CacheNever},
+		}},
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, body := get(t, srv, "/pool/")
+		if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+			t.Fatalf("GET %d Cached-Status = %q, want BYPASS", i+1, got)
+		}
+		if !strings.Contains(string(body), `"name":"hello_1.0.deb"`) {
+			t.Errorf("GET %d listing is not the rendered directory:\n%s", i+1, body)
+		}
+	}
+	if got := src.readdirs.Load(); got != 2 {
+		t.Errorf("origin readdirs = %d, want 2 (regenerated per request)", got)
+	}
+	if st := cache.Stats(); st.Entries != 0 || st.RuleNeverBypasses != 2 {
+		t.Errorf("entries=%d never-bypasses=%d, want 0/2 (never stores, counts per response)", st.Entries, st.RuleNeverBypasses)
+	}
+
+	// Other listings cache normally: MISS then HIT, one sweep.
+	resp, _ := get(t, srv, "/dists/")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("unruled listing Cached-Status = %q, want MISS", got)
+	}
+	resp, _ = get(t, srv, "/dists/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("unruled repeat Cached-Status = %q, want HIT", got)
+	}
+	if got := src.readdirs.Load(); got != 3 {
+		t.Errorf("origin readdirs = %d, want 3 (the never pair plus one ruled-out sweep)", got)
+	}
+}
+
+func TestDirRuleCacheAlwaysForcesListingPastCutoff(t *testing.T) {
+	// `cache: always` on a `path_type: dir` rule forces the generated
+	// listing past the admission cutoff like it does for files: a
+	// listing far over cache.max_entry_size is stored anyway and
+	// answers MISS then HIT.
+	srv, src, cache := newAutoindexServer(t, indexServerOptions{
+		mode:         domain.IndexJSON,
+		maxEntrySize: 8, // every listing is far over the cutoff
+		specs: []domain.Rule{{
+			Match:   domain.MatchSpec{PathPrefix: "/pool/", PathType: domain.PathTypeDir},
+			Aspects: domain.Aspects{Cache: domain.CacheAlways},
+		}},
+	})
+
+	resp, body := get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
+		t.Fatalf("forced listing Cached-Status = %q, want MISS (admitted despite the cutoff)", got)
+	}
+	if !strings.Contains(string(body), `"name":"hello_1.0.deb"`) {
+		t.Errorf("forced listing is not the rendered directory:\n%s", body)
+	}
+	resp, _ = get(t, srv, "/pool/")
+	if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+		t.Fatalf("second forced listing Cached-Status = %q, want HIT", got)
+	}
+	st := cache.Stats()
+	if st.Entries != 1 {
+		t.Errorf("entries = %d, want 1 (the forced listing)", st.Entries)
+	}
+	if st.RuleForcedAdmissions != 1 {
+		t.Errorf("forced admissions = %d, want 1", st.RuleForcedAdmissions)
+	}
+	if got := src.readdirs.Load(); got != 1 {
+		t.Errorf("origin readdirs = %d, want 1 (one render, then served from RAM)", got)
+	}
+
+	// Unruled listings stay over-cutoff: served, never stored.
+	resp, _ = get(t, srv, "/dists/")
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+		t.Errorf("over-cutoff listing Cached-Status = %q, want BYPASS", got)
+	}
+	if st := cache.Stats(); st.Entries != 1 {
+		t.Errorf("entries = %d, want 1 (the cutoff still binds unruled listings)", st.Entries)
+	}
+}
+
+func TestListingStaysConfinedToRoot(t *testing.T) {
+	// Listings answer with the same origin confinement as files: the
+	// symlink that escapes the root never lists (nor redirects),
+	// traversal-shaped paths 404, and a file's slash form stays 404.
+	// The in-root symlink to a directory does what nginx does: it
+	// lists through the link — confinement is about escaping, not
+	// about in-root links.
+	srv, _, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexJSON, root: newFixtureRepo(t)})
+
+	for _, p := range []string{
+		"/outside/",     // symlink escaping the root, slash form
+		"/outside",      // ...and slash-less: no redirect either
+		"/../../etc/",   // traversal above root
+		"/sub/../../",   // traversal that walks out of the tree
+		"/file.txt/",    // a file's slash form
+		"/alias/",       // an in-root symlink to a file
+		"/no-such-dir/", // never existed
+	} {
+		resp, _ := get(t, srv, p)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: status = %d, want %d", p, resp.StatusCode, http.StatusNotFound)
+		}
+	}
+
+	// The subdirectory does list, naming its file.
+	resp, body := get(t, srv, "/sub/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sub/: status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), `"name":"nested.txt"`) {
+		t.Errorf("listing of /sub/ missing nested.txt:\n%s", body)
+	}
+
+	// The in-root symlink to a directory redirects to its slash form
+	// (nginx behavior — the link behaves as the directory it is).
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := noRedirect.Get(srv.URL + "/sub")
+	if err != nil {
+		t.Fatalf("GET /sub: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/sub/" {
+		t.Errorf("GET /sub: status=%d Location=%q, want 301 and /sub/", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
