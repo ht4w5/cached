@@ -89,16 +89,24 @@ type cacheOptions struct {
 	shards       int
 }
 
-// countingSource wraps a FileSource and counts origin opens, so tests
-// can observe whether responses touched the disk.
+// countingSource wraps a FileSource and counts origin opens and stats,
+// so tests can observe both whether a response read the origin (opens)
+// and whether it revalidated against it (stats — the cheap freshness
+// check that must not open the file).
 type countingSource struct {
 	domain.FileSource
 	opens atomic.Int64
+	stats atomic.Int64
 }
 
 func (c *countingSource) Open(name string) (domain.File, error) {
 	c.opens.Add(1)
 	return c.FileSource.Open(name)
+}
+
+func (c *countingSource) Stat(name string) (domain.FileStat, error) {
+	c.stats.Add(1)
+	return c.FileSource.Stat(name)
 }
 
 // newCachedServer starts the real handler over a fixture repository and
@@ -115,7 +123,7 @@ func newCachedServer(t *testing.T, o cacheOptions) (*httptest.Server, *countingS
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, o.maxEntrySize)))
+	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, o.maxEntrySize, 0)))
 	t.Cleanup(srv.Close)
 	return srv, src, cache
 }
@@ -589,7 +597,7 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, 1<<30)))
+	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, 1<<30, 0)))
 	t.Cleanup(srv.Close)
 
 	resp, err := srv.Client().Get(srv.URL + "/file.txt")
