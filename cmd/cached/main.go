@@ -130,6 +130,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ProtectedRatio:  cfg.Cache.ProtectedRatio,
 		SketchWidthBits: cfg.Cache.SketchWidthBits,
 		AdmissionWeight: cfg.Cache.AdmissionWeight,
+		// Opt-in integrity mode (ticket 10): per-entry CRC32C at
+		// admission, verified by the integrity sweep.
+		IntegrityCheck: cfg.Cache.IntegrityCheck,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "cached:", err)
@@ -191,6 +194,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// concurrently, drain under the one shared deadline.
 	srv := app.NewMultiServer(servers...)
 
+	// The self-audit sweeps (ticket 10, GLOSSARY: Reconcile) ride the
+	// same lifecycle: started with the servers on their configured
+	// cadences (drift always; checksum verification when the opt-in
+	// integrity mode is on), stopped before the loaders drain so no
+	// sweep ticks behind a shutdown. A fully disabled configuration
+	// (zero intervals, mode off) is a no-op start.
+	stopSweeps := app.NewSweeper(cache, log, app.SweeperOptions{
+		ReconcileInterval: cfg.Cache.ReconcileInterval,
+		IntegrityCheck:    cfg.Cache.IntegrityCheck,
+		IntegrityInterval: cfg.Cache.IntegrityInterval,
+	}).Start(ctx)
+
 	// Drain background loaders after the HTTP server has drained: request
 	// goroutines are the only spawners, so the loader count only falls
 	// from here. The bounded deadline mirrors the HTTP drain window.
@@ -204,9 +219,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: cfg.HTTP.ShutdownTimeout}); err != nil {
 		log.Error().Err(err).Msg("startup failed")
+		stopSweeps()
 		drainLoaders()
 		return 1
 	}
+	stopSweeps()
 	drainLoaders()
 	return 0
 }
