@@ -17,8 +17,10 @@ import (
 	"github.com/ht4w5/cached/internal/domain"
 )
 
-// ErrNotFound reports a URL path that does not resolve to a servable
-// origin file: missing, a directory (autoindex is off in this slice), or
+// ErrNotFound reports a URL path that does not resolve to servable
+// content: a missing origin file, a directory the current autoindex
+// mode does not answer (off 404s them; html/json redirect the
+// slash-less form and list the slash form, index.go), or a name
 // rejected by origin confinement.
 var ErrNotFound = errors.New("not found")
 
