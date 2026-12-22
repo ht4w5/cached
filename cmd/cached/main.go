@@ -145,7 +145,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	files := app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet)
+	// Autoindex (ticket 08): listings ride the same cache machinery as
+	// files, with their rules matched as path_type: dir.
+	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
 
 	srv := httpapi.New(
 		httpapi.NewHandler(files),

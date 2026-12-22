@@ -245,6 +245,9 @@ func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
 		t.Fatalf("GET /: status = %d, want 200", resp.StatusCode)
 	}
 	page := string(body)
+	if !strings.Contains(page, "<h1>Index of /</h1>") {
+		t.Errorf("html listing does not title the root as /:\n%s", page)
+	}
 	for _, name := range []string{"dists/", "empty/", "pool/", "Zebra.txt", "apple.txt"} {
 		if !strings.Contains(page, ">"+name+"<") {
 			t.Errorf("html listing missing the row %q:\n%s", name, page)

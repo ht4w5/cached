@@ -438,7 +438,7 @@ func renderHTMLListing(name string, entries []listingEntry) []byte {
 	var b bytes.Buffer
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
 	b.WriteString("<title>Index of ")
-	b.WriteString(html.EscapeString(dirPath + "/"))
+	b.WriteString(html.EscapeString(dirPath))
 	b.WriteString("</title>\n<style>\n")
 	b.WriteString("body{font:15px/1.5 system-ui,sans-serif;color:#1f2933;max-width:46rem;margin:2rem auto;padding:0 1rem}\n")
 	b.WriteString("h1{font-size:1.2rem;margin:0 0 1rem}\n")
@@ -447,7 +447,7 @@ func renderHTMLListing(name string, entries []listingEntry) []byte {
 	b.WriteString("td.size{text-align:right}\n")
 	b.WriteString("a{text-decoration:none}a:hover{text-decoration:underline}\n")
 	b.WriteString("</style>\n</head>\n<body>\n<h1>Index of ")
-	b.WriteString(html.EscapeString(dirPath + "/"))
+	b.WriteString(html.EscapeString(dirPath))
 	b.WriteString("</h1>\n<table>\n")
 	for _, e := range entries {
 		suffix := ""
