@@ -18,7 +18,7 @@ import (
 // fixture constants: independent facts the tests assert against.
 const (
 	fileSize = 1000
-	fileMod = 1_704_163_450 // 2024-01-02T03:04:05Z, set via Chtimes below
+	fileMod  = 1_704_163_450 // 2024-01-02T03:04:05Z, set via Chtimes below
 )
 
 func fileModTime() time.Time { return time.Unix(fileMod, 0).UTC() }
@@ -271,11 +271,11 @@ func TestDirectoryRequestsAre404(t *testing.T) {
 func TestTraversalAndEscapeRequestsAre404(t *testing.T) {
 	srv := newTestServer(t)
 	paths := []string{
-		"/../../etc/passwd",       // traversal above root
+		"/../../etc/passwd",         // traversal above root
 		"/%2e%2e/%2e%2e/etc/passwd", // encoded traversal
-		"//etc/passwd",             // double-slash absolute-looking path
-		"/file.txt/",               // trailing slash on a file
-		"/outside/secret",          // symlink escaping the root
+		"//etc/passwd",              // double-slash absolute-looking path
+		"/file.txt/",                // trailing slash on a file
+		"/outside/secret",           // symlink escaping the root
 		"/outside",                  // symlink to a directory outside the root
 		"/alias/nope",               // path below an in-root file symlink
 	}

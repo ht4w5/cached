@@ -126,11 +126,11 @@ func TestOpenMissingPathIsNotFound(t *testing.T) {
 func TestOpenConfinementIsNotFound(t *testing.T) {
 	o := newOrigin(t)
 	for _, name := range []string{
-		"/etc/passwd",       // absolute
-		"../file.bin",       // traversal above root
-		"escape/passwd",     // (symlink escape covered below via repo outside root)
-		"file.bin/",         // trailing slash on a file
-		"loop-a",            // symlink loop
+		"/etc/passwd",      // absolute
+		"../file.bin",      // traversal above root
+		"escape/passwd",    // (symlink escape covered below via repo outside root)
+		"file.bin/",        // trailing slash on a file
+		"loop-a",           // symlink loop
 		"sub/missing/../x", // missing component before traversal
 	} {
 		_, err := o.Open(name)
