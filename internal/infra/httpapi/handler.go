@@ -5,6 +5,7 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 
 	"github.com/ht4w5/cached/internal/app"
 )
@@ -39,6 +40,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+
+	// The slash-less form of a directory 301-redirects to the slash
+	// form (nginx behavior, ticket 08); the query rides along.
+	if file.RedirectTo != "" {
+		loc := (&url.URL{Path: file.RedirectTo, RawQuery: r.URL.RawQuery}).String()
+		http.Redirect(w, r, loc, http.StatusMovedPermanently)
+		return
+	}
 
 	w.Header().Set("Cached-Status", string(file.Decision))
 	// Must be set before ServeContent so If-None-Match and If-Range are
