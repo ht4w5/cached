@@ -8,7 +8,7 @@ with LRU eviction; the real retention policy is swapped in by ticket 04 at the s
 
 **Blocked by:** 02 (config foundation — needs `cache.max_size` / `cache.max_entry_size` keys).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] First GET of a file: `Cached-Status: MISS`, bytes identical to the origin; immediate second GET: `Cached-Status: HIT`, served from RAM with no origin read
 - [x] Files above `cache.max_entry_size` stream with `BYPASS` and are never stored
@@ -80,3 +80,7 @@ accounting drift; oversized files stream BYPASS and are never stored. The retent
 (`domain.Policy` = `AdmissionPolicy` + `Evictor`) is where ticket 04 drops in W-TinyLFU without
 touching accounting or sharding. Open follow-up recorded above: sendfile vs counting-writer on the
 BYPASS path (revisit with ticket 09's metrics work).
+
+## Answer
+
+Cache core merged to `spec/cached` in merge commit `4a727fd` ("merge: ticket 03 — cache core"). All checklist items done TDD-first (9 commits on `ticket/03-cache-core`); `go build`/`go vet`/`go test -race ./...` green at the merge. Key facts for later tickets: the retention seam is `AdmissionPolicy` + `Evictor` in `internal/domain/policy.go` (ticket 04 swaps the temporary LRU there; `Admit` runs under the shard lock before reservation — preserve the commit ordering the fuzz sampler depends on); semantic decisions and the sendfile/counting-writer trade-off (revisit in 09) recorded in `## Comments` above.
