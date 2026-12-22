@@ -52,7 +52,9 @@ func NewAdmin(files *app.FileServer, cache *memorycache.Cache, src domain.FileSo
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", a.requireGet(a.handleHealthz))
+	mux.HandleFunc("/metrics", a.requireGet(a.handleMetrics))
 	mux.HandleFunc("/api/config", a.requireGet(a.handleConfig))
+	mux.HandleFunc("/api/stats", a.requireGet(a.handleStats))
 	mux.HandleFunc("/", a.handleNotFound)
 	a.router = a.logRequests(mux)
 	return a
@@ -147,6 +149,105 @@ func (a *Admin) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // handleNotFound answers every unknown path with a JSON 404.
 func (a *Admin) handleNotFound(w http.ResponseWriter, r *http.Request) {
 	writeJSONError(w, http.StatusNotFound, "not found")
+}
+
+// --- /metrics and /api/stats ---
+
+// handleMetrics serves the Prometheus exposition: bounded aggregates
+// refreshed from one cache snapshot per scrape, plus the per-request
+// latency histogram the main handler's middleware records.
+func (a *Admin) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	a.metrics.WriteExposition(w)
+}
+
+// handleStats snapshots the counters (/api/stats): serving decisions
+// and hit ratio, bytes served from cache and disk, the memory
+// accounting, fills by mode, the rule-decision counters, and the
+// per-decision latency summary.
+func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
+	st := a.cache.Stats()
+
+	total := st.Hits + st.Misses + st.Bypasses + st.Stales
+	ratio := 0.0
+	if total > 0 {
+		ratio = float64(st.Hits) / float64(total)
+	}
+
+	writeJSON(w, http.StatusOK, statsJSON{
+		Hits:     st.Hits,
+		Misses:   st.Misses,
+		Bypasses: st.Bypasses,
+		Stales:   st.Stales,
+
+		HitRatio: ratio,
+
+		BytesServed: bytesServedJSON{
+			Cache: st.BytesServedFromCache,
+			Disk:  st.BytesServedFromDisk,
+		},
+
+		Entries:        st.Entries,
+		AccountedBytes: st.AccountedBytes,
+		ReservedBytes:  st.ReservedBytes,
+		Evictions:      st.Evictions,
+
+		Fills: fillsJSON{
+			Sync:  st.SyncFills,
+			Async: st.AsyncFills,
+		},
+
+		RuleDecisions: ruleDecisionsJSON{
+			NeverBypass:      st.RuleNeverBypasses,
+			ForcedAdmission:  st.RuleForcedAdmissions,
+			ForcedFill:       st.RuleForcedFills,
+			AlwaysCapRefusal: st.RuleAlwaysCapRefusals,
+		},
+
+		Latency: a.metrics.LatencySummary(),
+	})
+}
+
+// statsJSON is the /api/stats response.
+type statsJSON struct {
+	Hits     int64 `json:"hits"`
+	Misses   int64 `json:"misses"`
+	Bypasses int64 `json:"bypasses"`
+	Stales   int64 `json:"stales"`
+
+	// HitRatio is the share of all completed responses answered as
+	// HIT: hits / (hits + misses + bypasses + stales).
+	HitRatio float64 `json:"hit_ratio"`
+
+	BytesServed bytesServedJSON `json:"bytes_served"`
+
+	Entries        int64 `json:"entries"`
+	AccountedBytes int64 `json:"accounted_bytes"`
+	ReservedBytes  int64 `json:"reserved_bytes"`
+	Evictions      int64 `json:"evictions"`
+
+	Fills fillsJSON `json:"fills"`
+
+	RuleDecisions ruleDecisionsJSON `json:"rule_decisions"`
+
+	Latency map[string]LatencyStat `json:"latency"`
+}
+
+type bytesServedJSON struct {
+	Cache int64 `json:"cache"` // body bytes delivered from RAM (HIT/MISS/STALE)
+	Disk  int64 `json:"disk"`  // body bytes streamed from the origin (BYPASS)
+}
+
+type fillsJSON struct {
+	Sync  int64 `json:"sync"`
+	Async int64 `json:"async"`
+}
+
+type ruleDecisionsJSON struct {
+	NeverBypass      int64 `json:"never_bypass"`
+	ForcedAdmission  int64 `json:"forced_admission"`
+	ForcedFill       int64 `json:"forced_fill"`
+	AlwaysCapRefusal int64 `json:"always_cap_refusal"`
 }
 
 // --- /api/config ---

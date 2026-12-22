@@ -11,10 +11,12 @@ package httpapi
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -350,5 +352,257 @@ rules:
 	}
 	if r3.Cache != "never" {
 		t.Errorf("rules[3].cache = %q, want never", r3.Cache)
+	}
+}
+
+// driveAdminTraffic produces, through the real main handler, one
+// response of every serving decision plus one 404: a sync MISS of
+// file.txt, a HIT of it, a never-rule BYPASS of file.bin, a STALE of
+// file.txt after an origin change, and a 404 for a missing path. The
+// returned byte counts are what every counter test asserts against.
+func driveAdminTraffic(t *testing.T, f *adminFixture) {
+	t.Helper()
+
+	resp, body := mainGet(t, f, "/file.txt")
+	if resp.Header.Get("Cached-Status") != "MISS" || len(body) != fileSize {
+		t.Fatalf("first GET: status %q len %d, want MISS of %d", resp.Header.Get("Cached-Status"), len(body), fileSize)
+	}
+	resp, body = mainGet(t, f, "/file.txt")
+	if resp.Header.Get("Cached-Status") != "HIT" || len(body) != fileSize {
+		t.Fatalf("second GET: status %q, want HIT", resp.Header.Get("Cached-Status"))
+	}
+	resp, body = mainGet(t, f, "/file.bin")
+	if resp.Header.Get("Cached-Status") != "BYPASS" {
+		t.Fatalf("file.bin GET: status %q, want BYPASS under the never rule", resp.Header.Get("Cached-Status"))
+	}
+	if len(body) != 15 { // "\x00binary\x1fcontent"
+		t.Fatalf("file.bin body len = %d, want 15", len(body))
+	}
+	rewriteFixtureFile(t, f, "file.txt", strings.Repeat("x", 500))
+	resp, body = mainGet(t, f, "/file.txt")
+	if resp.Header.Get("Cached-Status") != "STALE" || len(body) != 500 {
+		t.Fatalf("changed GET: status %q len %d, want STALE of 500", resp.Header.Get("Cached-Status"), len(body))
+	}
+	resp, _ = mainGet(t, f, "/no-such-file")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing GET: status %d, want 404", resp.StatusCode)
+	}
+}
+
+// parseExposition reads a Prometheus text exposition into a map from
+// the full sample name (labels included) to its value.
+func parseExposition(t *testing.T, body string) map[string]float64 {
+	t.Helper()
+	out := make(map[string]float64)
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, " ")
+		if !ok {
+			t.Fatalf("malformed exposition line %q", line)
+		}
+		v, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			t.Fatalf("exposition value for %s: %v", name, err)
+		}
+		out[name] = v
+	}
+	return out
+}
+
+func TestAdminStatsSnapshotCountsEveryDecision(t *testing.T) {
+	f := newAdminFixture(t, `
+rules:
+  - match: { path_suffix: .bin }
+    cache: never
+`)
+	driveAdminTraffic(t, f)
+
+	resp, body := adminGet(t, f.admin.URL+"/api/stats")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var stats struct {
+		Hits     int64 `json:"hits"`
+		Misses   int64 `json:"misses"`
+		Bypasses int64 `json:"bypasses"`
+		Stales   int64 `json:"stales"`
+
+		HitRatio float64 `json:"hit_ratio"`
+
+		BytesServed struct {
+			Cache int64 `json:"cache"`
+			Disk  int64 `json:"disk"`
+		} `json:"bytes_served"`
+
+		Entries        int64 `json:"entries"`
+		AccountedBytes int64 `json:"accounted_bytes"`
+		ReservedBytes  int64 `json:"reserved_bytes"`
+		Evictions      int64 `json:"evictions"`
+
+		Fills struct {
+			Sync  int64 `json:"sync"`
+			Async int64 `json:"async"`
+		} `json:"fills"`
+
+		RuleDecisions struct {
+			NeverBypass      int64 `json:"never_bypass"`
+			ForcedAdmission  int64 `json:"forced_admission"`
+			ForcedFill       int64 `json:"forced_fill"`
+			AlwaysCapRefusal int64 `json:"always_cap_refusal"`
+		} `json:"rule_decisions"`
+
+		Latency map[string]struct {
+			Count      int64   `json:"count"`
+			AvgSeconds float64 `json:"avg_seconds"`
+			P50Seconds float64 `json:"p50_seconds"`
+			P95Seconds float64 `json:"p95_seconds"`
+			P99Seconds float64 `json:"p99_seconds"`
+		} `json:"latency"`
+	}
+	decodeJSON(t, "/api/stats", body, &stats)
+
+	if stats.Hits != 1 || stats.Misses != 1 || stats.Bypasses != 1 || stats.Stales != 1 {
+		t.Errorf("decisions = hit %d miss %d bypass %d stale %d, want 1 1 1 1",
+			stats.Hits, stats.Misses, stats.Bypasses, stats.Stales)
+	}
+	if want := 0.25; stats.HitRatio != want {
+		t.Errorf("hit_ratio = %v, want %v (1 of 4 responses was a HIT)", stats.HitRatio, want)
+	}
+	if want := int64(fileSize + fileSize + 500); stats.BytesServed.Cache != want {
+		t.Errorf("bytes served from cache = %d, want %d", stats.BytesServed.Cache, want)
+	}
+	if stats.BytesServed.Disk != 15 {
+		t.Errorf("bytes served from disk = %d, want 15 (the bypassed file.bin)", stats.BytesServed.Disk)
+	}
+	if stats.Entries != 1 {
+		t.Errorf("entries = %d, want 1 (file.txt, refilled)", stats.Entries)
+	}
+	if want := accountedFor("file.txt", 500); stats.AccountedBytes != want {
+		t.Errorf("accounted bytes = %d, want %d", stats.AccountedBytes, want)
+	}
+	if stats.ReservedBytes != 0 {
+		t.Errorf("reserved bytes = %d, want 0 (no fills in flight)", stats.ReservedBytes)
+	}
+	if stats.Evictions != 0 {
+		t.Errorf("evictions = %d, want 0 (invalidations are not pressure evictions)", stats.Evictions)
+	}
+	if stats.Fills.Sync != 2 || stats.Fills.Async != 0 {
+		t.Errorf("fills = sync %d async %d, want 2 0 (the miss and the stale refill)", stats.Fills.Sync, stats.Fills.Async)
+	}
+	if stats.RuleDecisions.NeverBypass != 1 {
+		t.Errorf("never-bypass rule decisions = %d, want 1", stats.RuleDecisions.NeverBypass)
+	}
+	if stats.RuleDecisions.ForcedAdmission != 0 || stats.RuleDecisions.ForcedFill != 0 || stats.RuleDecisions.AlwaysCapRefusal != 0 {
+		t.Errorf("rule decisions = %+v, want the other three zero", stats.RuleDecisions)
+	}
+
+	// The latency summary: one observation per decision, all four
+	// decisions present, zero-valued quantiles nowhere.
+	for _, d := range []string{"hit", "miss", "bypass", "stale"} {
+		lat, ok := stats.Latency[d]
+		if !ok {
+			t.Fatalf("latency summary missing the %q decision (got %v)", d, stats.Latency)
+		}
+		if lat.Count != 1 {
+			t.Errorf("latency[%q].count = %d, want 1", d, lat.Count)
+		}
+		if lat.AvgSeconds <= 0 || lat.P50Seconds <= 0 || lat.P95Seconds <= 0 || lat.P99Seconds <= 0 {
+			t.Errorf("latency[%q] = %+v, want positive duration stats", d, lat)
+		}
+	}
+}
+
+func TestMetricsExpositionServesBoundedAggregates(t *testing.T) {
+	f := newAdminFixture(t, `
+rules:
+  - match: { path_suffix: .bin }
+    cache: never
+`)
+	driveAdminTraffic(t, f)
+
+	resp, body := adminGet(t, f.admin.URL+"/metrics")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("content type = %q, want the Prometheus text exposition form", ct)
+	}
+	m := parseExposition(t, body)
+
+	// Decision counters, exactly the traffic driven above.
+	for name, want := range map[string]float64{
+		`cached_responses_total{decision="hit"}`:                     1,
+		`cached_responses_total{decision="miss"}`:                    1,
+		`cached_responses_total{decision="bypass"}`:                  1,
+		`cached_responses_total{decision="stale"}`:                   1,
+		`cached_bytes_served_total{source="cache"}`:                  float64(fileSize + fileSize + 500),
+		`cached_bytes_served_total{source="disk"}`:                   15,
+		`cached_fills_total{mode="sync"}`:                            2,
+		`cached_fills_total{mode="async"}`:                           0,
+		`cached_evictions_total`:                                     0,
+		`cached_rule_decisions_total{decision="never_bypass"}`:       1,
+		`cached_rule_decisions_total{decision="forced_admission"}`:   0,
+		`cached_rule_decisions_total{decision="forced_fill"}`:        0,
+		`cached_rule_decisions_total{decision="always_cap_refusal"}`: 0,
+		`cached_entries`:                  1,
+		`cached_accounted_bytes`:          float64(accountedFor("file.txt", 500)),
+		`cached_reserved_bytes`:           0,
+		`cached_reconcile_drift_total`:    0, // ticket 10's sweeps, pre-registered at zero
+		`cached_integrity_failures_total`: 0,
+	} {
+		if got, ok := m[name]; !ok || got != want {
+			t.Errorf("%s = %v (present %v), want %v", name, got, ok, want)
+		}
+	}
+
+	// The latency histogram: all four decisions present, one
+	// observation each, in the classic le-bucket exposition.
+	for _, d := range []string{"hit", "miss", "bypass", "stale"} {
+		if got, ok := m[fmt.Sprintf(`cached_request_duration_seconds_count{decision=%q}`, d)]; !ok || got != 1 {
+			t.Errorf("latency count for decision %q = %v (present %v), want 1", d, got, ok)
+		}
+		var sawBucket bool
+		for name := range m {
+			if strings.HasPrefix(name, `cached_request_duration_seconds_bucket{decision="`+d+`"`) {
+				sawBucket = true
+				break
+			}
+		}
+		if !sawBucket {
+			t.Errorf("no le-bucket series for decision %q in the exposition", d)
+		}
+	}
+
+	// Per-shard gauges: one pair per configured shard, and their sum
+	// is the cache's accounted bytes — the accounting never hides
+	// across the partition.
+	var shardSum float64
+	sawShardGauge := false
+	for name, v := range m {
+		if strings.HasPrefix(name, `cached_shard_accounted_bytes{shard=`) {
+			shardSum += v
+			sawShardGauge = true
+		}
+	}
+	if !sawShardGauge {
+		t.Error("no cached_shard_accounted_bytes series in the exposition")
+	}
+	if shardSum != float64(accountedFor("file.txt", 500)) {
+		t.Errorf("sum of per-shard accounted gauges = %v, want %v", shardSum, float64(accountedFor("file.txt", 500)))
+	}
+	if _, ok := m[`cached_shard_reserved_bytes{shard="0"}`]; !ok {
+		t.Error("no cached_shard_reserved_bytes{shard=\"0\"} series in the exposition")
+	}
+
+	// Cardinality is bounded: no series carries a per-file label.
+	for _, path := range []string{"file.txt", "file.bin"} {
+		for name := range m {
+			if strings.Contains(name, path) {
+				t.Errorf("per-file series %q in the exposition", name)
+			}
+		}
 	}
 }
