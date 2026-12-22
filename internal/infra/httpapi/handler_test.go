@@ -839,6 +839,105 @@ func TestConcurrentAsyncMissesShareOneLoader(t *testing.T) {
 	}
 }
 
+func TestRefusedReservationSilentlyDropsFillAndServingStaysCorrect(t *testing.T) {
+	// Under memory pressure the reservation is refused (ADR-0002) and
+	// the fill is silently dropped: the entry never materializes,
+	// nothing leaks, and serving stays byte-correct either way — async
+	// misses keep streaming BYPASS, sync misses fall back to streaming.
+	// A cap of 300 bytes cannot hold even the smallest fixture file
+	// once entry overhead is charged, so every fill is refused.
+	t.Run("async", func(t *testing.T) {
+		srv, _, cache, _ := newCachedServerFS(t, cacheOptions{
+			cap:          300,
+			maxEntrySize: 1 << 30,
+			syncFillMax:  4096, // big.bin is async territory
+			shards:       32,
+		})
+		client := srv.Client()
+		client.Timeout = 5 * time.Second
+
+		resp, err := client.Get(srv.URL + "/big.bin")
+		if err != nil {
+			t.Fatalf("GET under pressure: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+			t.Errorf("GET under pressure Cached-Status = %q, want BYPASS", got)
+		}
+		if string(body) != bigContent() {
+			t.Error("body under pressure differs from the origin bytes")
+		}
+		// The loader ran and was refused; nothing was held or stored.
+		pollUntil(t, 5*time.Second, "dropped fill attempt did not run", func() bool {
+			return cache.Stats().AsyncFills == 1
+		})
+
+		// Serving stays correct for the next client too.
+		resp2, err := client.Get(srv.URL + "/big.bin")
+		if err != nil {
+			t.Fatalf("second GET under pressure: %v", err)
+		}
+		body2, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if got := resp2.Header.Get("Cached-Status"); got != "BYPASS" {
+			t.Errorf("second GET Cached-Status = %q, want BYPASS (the fill was dropped)", got)
+		}
+		if string(body2) != bigContent() {
+			t.Error("second body differs from the origin bytes")
+		}
+
+		st := cache.Stats()
+		if st.Entries != 0 || st.AccountedBytes != 0 || st.ReservedBytes != 0 {
+			t.Errorf("cache after dropped fills: entries=%d accounted=%d reserved=%d, want all 0",
+				st.Entries, st.AccountedBytes, st.ReservedBytes)
+		}
+		if st.Bypasses != 2 {
+			t.Errorf("bypasses = %d, want 2", st.Bypasses)
+		}
+	})
+
+	t.Run("sync", func(t *testing.T) {
+		srv, _, cache, _ := newCachedServerFS(t, cacheOptions{
+			cap:          300,
+			maxEntrySize: 1 << 30,
+			syncFillMax:  1 << 20, // file.txt is sync territory
+			shards:       32,
+		})
+		client := srv.Client()
+		client.Timeout = 5 * time.Second
+
+		for i := 0; i < 2; i++ {
+			resp, err := client.Get(srv.URL + "/file.txt")
+			if err != nil {
+				t.Fatalf("GET %d under pressure: %v", i+1, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %d status = %d, want 200", i+1, resp.StatusCode)
+			}
+			if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+				t.Errorf("GET %d Cached-Status = %q, want BYPASS (fill refused)", i+1, got)
+			}
+			if string(body) != fileContent() {
+				t.Errorf("GET %d body differs from the origin bytes", i+1)
+			}
+		}
+
+		st := cache.Stats()
+		if st.SyncFills != 2 {
+			t.Errorf("sync fills = %d, want 2 (one refused attempt per miss)", st.SyncFills)
+		}
+		if st.Entries != 0 || st.ReservedBytes != 0 {
+			t.Errorf("cache after refused sync fills: entries=%d reserved=%d, want 0/0", st.Entries, st.ReservedBytes)
+		}
+		if st.Bypasses != 2 {
+			t.Errorf("bypasses = %d, want 2", st.Bypasses)
+		}
+	})
+}
+
 func TestCanceledStreamDoesNotAbortBackgroundFill(t *testing.T) {
 	// A client cancelling mid-stream must not abort the background fill:
 	// the stream owns its own origin handle and the loader owns another,
