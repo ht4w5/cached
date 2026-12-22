@@ -839,6 +839,72 @@ func TestConcurrentAsyncMissesShareOneLoader(t *testing.T) {
 	}
 }
 
+func TestCanceledStreamDoesNotAbortBackgroundFill(t *testing.T) {
+	// A client cancelling mid-stream must not abort the background fill:
+	// the stream owns its own origin handle and the loader owns another,
+	// so the abandoned response dies with its handle alone. The cancel
+	// lands while the loader is still mid-read (the gate proves it), and
+	// the fill still completes — the next GET is a HIT.
+	srv, _, cache, _, gate := newGatedServer(t, cacheOptions{
+		cap:          32 << 20, // per-shard quota 1MiB: big.bin fits
+		maxEntrySize: 1 << 30,
+		syncFillMax:  4096, // big.bin is async territory
+		shards:       32,
+	}, "big.bin", 0)
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/big.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET large miss: %v", err)
+	}
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+		t.Errorf("large miss Cached-Status = %q, want BYPASS", got)
+	}
+	var first [1]byte
+	if _, err := io.ReadFull(resp.Body, first[:]); err != nil {
+		t.Fatalf("read first byte: %v", err)
+	}
+	// The loader is mid-fill when the client hangs up.
+	pollUntil(t, 5*time.Second, "background fill did not start", func() bool {
+		return cache.Stats().ReservedBytes == accountedFor("big.bin", bigSize)
+	})
+	cancel()
+	_, _ = io.Copy(io.Discard, resp.Body) // the connection dies; that is the point
+	resp.Body.Close()
+
+	gate.releaseGate() // let the in-flight fill proceed
+	pollUntil(t, 5*time.Second, "canceled stream aborted its background fill", func() bool {
+		return cache.Stats().Entries == 1
+	})
+
+	// The entry the abandoned fill produced serves the next client.
+	resp2, err := client.Get(srv.URL + "/big.bin")
+	if err != nil {
+		t.Fatalf("GET after canceled stream: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if got := resp2.Header.Get("Cached-Status"); got != "HIT" {
+		t.Errorf("GET after canceled stream Cached-Status = %q, want HIT", got)
+	}
+	if string(body2) != bigContent() {
+		t.Error("HIT body differs from the origin bytes")
+	}
+	st := cache.Stats()
+	if st.AsyncFills != 1 {
+		t.Errorf("async fills = %d, want 1 (the canceled stream's loader completed)", st.AsyncFills)
+	}
+	if st.Entries != 1 || st.ReservedBytes != 0 {
+		t.Errorf("cache after canceled stream: entries=%d reserved=%d, want 1/0", st.Entries, st.ReservedBytes)
+	}
+}
+
 func TestLargeMissStreamsBypassAndFillsInBackground(t *testing.T) {
 	// Above the sync-fill cutoff a miss must not wait for the fill: the
 	// response streams (BYPASS) off its own origin handle while one
