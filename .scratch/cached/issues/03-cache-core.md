@@ -8,7 +8,7 @@ with LRU eviction; the real retention policy is swapped in by ticket 04 at the s
 
 **Blocked by:** 02 (config foundation — needs `cache.max_size` / `cache.max_entry_size` keys).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] First GET of a file: `Cached-Status: MISS`, bytes identical to the origin; immediate second GET: `Cached-Status: HIT`, served from RAM with no origin read
 - [ ] Files above `cache.max_entry_size` stream with `BYPASS` and are never stored
