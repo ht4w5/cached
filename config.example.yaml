@@ -40,10 +40,14 @@ cache:
                                 # (quota 32–48GiB, with GOMEMLIMIT above it).
   max_entry_size: 1GiB          # admission cutoff: larger origin files stream (BYPASS)
                                 # and are never stored
+  sync_fill_max: 4MiB           # fill-mode cutoff: misses at or below it fill while the
+                                # request waits (MISS from RAM); larger misses stream
+                                # immediately (BYPASS) while one background loader
+                                # fills the entry — a later request HITs
   shards: 32                    # fixed partition count; per-shard quota = max_size/shards
-  # Later cache slices add their own keys here (retention, fill modes,
-  # freshness, sweeps). Those keys are accepted but inactive until their
-  # slices ship.
+  # Later cache slices add their own keys here (retention, freshness,
+  # sweeps). Those keys are accepted but inactive until their slices
+  # ship.
 
 # Later feature slices add their own sections to this schema (admin,
 # autoindex, rules). Keys for those sections are already accepted in this
