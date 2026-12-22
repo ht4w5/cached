@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
+	"strconv"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -55,6 +57,7 @@ func NewAdmin(files *app.FileServer, cache *memorycache.Cache, src domain.FileSo
 	mux.HandleFunc("/metrics", a.requireGet(a.handleMetrics))
 	mux.HandleFunc("/api/config", a.requireGet(a.handleConfig))
 	mux.HandleFunc("/api/stats", a.requireGet(a.handleStats))
+	mux.HandleFunc("/api/entries", a.requireGet(a.handleEntries))
 	mux.HandleFunc("/", a.handleNotFound)
 	a.router = a.logRequests(mux)
 	return a
@@ -149,6 +152,111 @@ func (a *Admin) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // handleNotFound answers every unknown path with a JSON 404.
 func (a *Admin) handleNotFound(w http.ResponseWriter, r *http.Request) {
 	writeJSONError(w, http.StatusNotFound, "not found")
+}
+
+// --- /api/entries ---
+
+// entrySorts are the ranked orders /api/entries accepts, descending in
+// the named quantity (GLOSSARY: the retention analyst's dump — what
+// the policy keeps versus the request distribution).
+const (
+	sortBytes  = "bytes"  // body bytes served from the entry
+	sortHits   = "hits"   // completed HIT responses
+	sortSize   = "size"   // stored bytes
+	sortRecent = "recent" // last access, newest first
+)
+
+// defaultEntriesLimit is the dump's default row count; the retention
+// analyst raises it deliberately for full exports.
+const defaultEntriesLimit = 100
+
+// handleEntries dumps the stored entries: key, size, hits, bytes
+// served, retention segment, and times, ranked by ?sort=bytes|hits|
+// size|recent (default bytes, descending) and truncated to ?limit=N
+// (default 100). The dump is a snapshot for analysis, not a live view.
+func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	sortKey := q.Get("sort")
+	if sortKey == "" {
+		sortKey = sortBytes
+	}
+	limit := defaultEntriesLimit
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeJSONError(w, http.StatusBadRequest, "invalid limit: want a positive integer")
+			return
+		}
+		limit = n
+	}
+
+	dumps := a.cache.Entries()
+	// Key-ascending base order, so equal ranks resolve identically on
+	// every dump.
+	sort.Slice(dumps, func(i, j int) bool { return dumps[i].Key < dumps[j].Key })
+	less := func(i, j int) bool { return false }
+	switch sortKey {
+	case sortBytes:
+		less = func(i, j int) bool { return dumps[i].BytesServed > dumps[j].BytesServed }
+	case sortHits:
+		less = func(i, j int) bool { return dumps[i].Hits > dumps[j].Hits }
+	case sortSize:
+		less = func(i, j int) bool { return dumps[i].Size > dumps[j].Size }
+	case sortRecent:
+		less = func(i, j int) bool { return dumps[i].LastAccess.After(dumps[j].LastAccess) }
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid sort: want bytes, hits, size, or recent")
+		return
+	}
+	sort.SliceStable(dumps, less)
+
+	total := len(dumps)
+	if len(dumps) > limit {
+		dumps = dumps[:limit]
+	}
+	entries := make([]entryJSON, 0, len(dumps))
+	for _, d := range dumps {
+		entries = append(entries, entryJSON{
+			Key:         d.Key,
+			Size:        d.Size,
+			Hits:        d.Hits,
+			BytesServed: d.BytesServed,
+			Segment:     string(d.Segment),
+			ModTime:     d.ModTime.UTC().Format(time.RFC3339),
+			LastAccess:  d.LastAccess.UTC().Format(time.RFC3339),
+		})
+	}
+	writeJSON(w, http.StatusOK, entriesResponseJSON{
+		Sort:     sortKey,
+		Limit:    limit,
+		Total:    total,
+		Returned: len(entries),
+		Entries:  entries,
+	})
+}
+
+// entriesResponseJSON is the /api/entries envelope: what was ranked,
+// how, and how much of it.
+type entriesResponseJSON struct {
+	Sort     string      `json:"sort"`
+	Limit    int         `json:"limit"`
+	Total    int         `json:"total"`
+	Returned int         `json:"returned"`
+	Entries  []entryJSON `json:"entries"`
+}
+
+// entryJSON is one stored entry in the dump: the identity, size, and
+// hit-path stats of a cached file, the retention segment holding it,
+// and its times as RFC 3339.
+type entryJSON struct {
+	Key         string `json:"key"`
+	Size        int64  `json:"size"`
+	Hits        int64  `json:"hits"`
+	BytesServed int64  `json:"bytes_served"`
+	Segment     string `json:"segment"`
+	ModTime     string `json:"modtime"`
+	LastAccess  string `json:"last_access"`
 }
 
 // --- /metrics and /api/stats ---

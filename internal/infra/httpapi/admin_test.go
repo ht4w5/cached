@@ -606,3 +606,153 @@ rules:
 		}
 	}
 }
+
+// getEntries drives the three fixture files into the cache with
+// distinct hit counts and returns the decoded /api/entries response
+// for one query.
+func getEntries(t *testing.T, f *adminFixture, query string) (entriesResponseJSON, string) {
+	t.Helper()
+	mainGet(t, f, "/file.txt") // MISS
+	mainGet(t, f, "/big.bin")  // MISS
+	mainGet(t, f, "/sub/nested.txt")
+	mainGet(t, f, "/file.txt") // HIT 1
+	mainGet(t, f, "/file.txt") // HIT 2
+	mainGet(t, f, "/big.bin")  // HIT 1
+
+	resp, body := adminGet(t, f.admin.URL+"/api/entries"+query)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/entries%s: status %d, want 200 (body %q)", query, resp.StatusCode, body)
+	}
+	var got entriesResponseJSON
+	decodeJSON(t, "/api/entries", body, &got)
+	return got, body
+}
+
+func entryKeys(e []entryJSON) []string {
+	keys := make([]string, len(e))
+	for i, x := range e {
+		keys[i] = x.Key
+	}
+	return keys
+}
+
+func TestAdminEntriesDumpSortsAndLimits(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	// Default: sort=bytes (bytes served, descending), limit=100.
+	got, _ := getEntries(t, f, "")
+	if got.Sort != "bytes" || got.Limit != 100 {
+		t.Errorf("defaults: sort %q limit %d, want bytes 100", got.Sort, got.Limit)
+	}
+	if got.Total != 3 || got.Returned != 3 {
+		t.Fatalf("total %d returned %d, want 3 3", got.Total, got.Returned)
+	}
+	if keys := entryKeys(got.Entries); !equal(keys, []string{"big.bin", "file.txt", "sub/nested.txt"}) {
+		t.Errorf("default order = %v, want bytes-served descending", keys)
+	}
+
+	// Per-entry fields, independently recomputed.
+	big := got.Entries[0]
+	if big.Size != bigSize || big.Hits != 1 || big.BytesServed != bigSize {
+		t.Errorf("big.bin entry = %+v, want size %d hits 1 bytes %d", big, bigSize, bigSize)
+	}
+	if big.Segment != "window" {
+		t.Errorf("big.bin segment = %q, want window (a fresh entry)", big.Segment)
+	}
+	if big.ModTime == "" || big.LastAccess == "" {
+		t.Errorf("big.bin times = %q / %q, want RFC3339 modtime and last access", big.ModTime, big.LastAccess)
+	}
+
+	var small entryJSON
+	for _, e := range got.Entries {
+		if e.Key == "file.txt" {
+			small = e
+		}
+	}
+	if small.Hits != 2 || small.BytesServed != 2*fileSize {
+		t.Errorf("file.txt entry = %+v, want hits 2 bytes %d", small, 2*fileSize)
+	}
+	if want := fileModTime().Format(time.RFC3339); small.ModTime != want {
+		t.Errorf("file.txt modtime = %q, want the fixture's pinned %q", small.ModTime, want)
+	}
+	if last, err := time.Parse(time.RFC3339, small.LastAccess); err != nil || !last.After(fileModTime()) {
+		t.Errorf("file.txt last access = %q (err %v), want a post-admission timestamp", small.LastAccess, err)
+	}
+
+	// Every ranked sort, each against an independently known order.
+	for q, want := range map[string][]string{
+		"?sort=hits":   {"file.txt", "big.bin", "sub/nested.txt"},
+		"?sort=size":   {"big.bin", "file.txt", "sub/nested.txt"},
+		"?sort=recent": {"big.bin", "file.txt", "sub/nested.txt"}, // big.bin's hit is the newest access so far
+	} {
+		got, _ := getEntries(t, f, q)
+		if keys := entryKeys(got.Entries); !equal(keys, want) {
+			t.Errorf("sort %s order = %v, want %v", q, keys, want)
+		}
+	}
+
+	// Recency tracks the last access, not the admission: one more hit
+	// on the coldest file and it leads the recent sort.
+	mainGet(t, f, "/sub/nested.txt")
+	_, body := adminGet(t, f.admin.URL+"/api/entries?sort=recent")
+	var recent entriesResponseJSON
+	decodeJSON(t, "/api/entries?sort=recent", body, &recent)
+	if keys := entryKeys(recent.Entries); keys[0] != "sub/nested.txt" {
+		t.Errorf("recent order after the last hit = %v, want sub/nested.txt first", keys)
+	}
+
+	// Limit truncates after the sort.
+	got, _ = getEntries(t, f, "?sort=hits&limit=1")
+	if got.Total != 3 || got.Returned != 1 || len(got.Entries) != 1 {
+		t.Fatalf("limited dump: total %d returned %d len %d, want 3 1 1", got.Total, got.Returned, len(got.Entries))
+	}
+	if got.Entries[0].Key != "file.txt" {
+		t.Errorf("limit=1 head = %q, want file.txt (the hit leader)", got.Entries[0].Key)
+	}
+}
+
+func TestAdminEntriesRejectsBadSortAndLimit(t *testing.T) {
+	f := newAdminFixture(t, "")
+	mainGet(t, f, "/file.txt")
+
+	for _, q := range []string{"?sort=bogus", "?limit=0", "?limit=-1", "?limit=abc"} {
+		resp, body := adminGet(t, f.admin.URL+"/api/entries"+q)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET /api/entries%s: status %d, want 400 (body %q)", q, resp.StatusCode, body)
+		}
+		var e map[string]string
+		decodeJSON(t, "400", body, &e)
+		if e["error"] == "" {
+			t.Errorf("GET /api/entries%s body = %q, want a JSON error", q, body)
+		}
+	}
+}
+
+func TestAdminEntriesEmptyCacheDumpsEmptyArray(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	resp, body := adminGet(t, f.admin.URL+"/api/entries")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var got entriesResponseJSON
+	decodeJSON(t, "/api/entries", body, &got)
+	if got.Total != 0 || len(got.Entries) != 0 {
+		t.Errorf("empty dump: total %d entries %v, want 0 none", got.Total, got.Entries)
+	}
+	if !strings.Contains(body, `"entries": [`) || strings.Contains(body, `"entries": null`) {
+		t.Errorf("empty dump body = %q, want an empty JSON array, not null", body)
+	}
+}
+
+func equal(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
