@@ -505,3 +505,90 @@ func TestCheckConfigRejectsInvalidRules(t *testing.T) {
 		t.Error("stdout reported config OK despite the invalid rule")
 	}
 }
+
+func TestAdminListenerServesHealthzAndMetrics(t *testing.T) {
+	// The full wiring, as a real child process: with admin.listen set,
+	// a second listener hosts the control plane alongside the main one,
+	// both rise and fall with one signal, and the exposition reflects
+	// what the main listener actually served.
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+	adminSock := filepath.Join(t.TempDir(), "cached-admin.sock")
+	path := writeMainConfig(t, "server:\n  listen: unix:"+sock+"\n  root: "+repo+"\nadmin:\n  listen: unix:"+adminSock+"\n")
+
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(),
+		"CACHED_TEST_CHILD=1",
+		"CACHED_TEST_ARGS=-c "+path,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+
+	// One real download through the main listener, then the admin
+	// plane must report it.
+	waitForServer(t, unixSocketClient(sock), "http://cached/file.txt")
+
+	admin := unixSocketClient(adminSock)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := admin.Get("http://cached/healthz")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && strings.Contains(string(body), `"ok"`) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			// Let the child drain and exit before touching its stderr
+			// buffer (reading a live bytes.Buffer races the copier).
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("admin listener did not come up (stderr %q)", stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	resp, err := admin.Get("http://cached/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /metrics: %v", err)
+	}
+	exposition := string(body)
+	for _, want := range []string{
+		`cached_responses_total{decision="miss"}`,
+		`cached_bytes_served_total{source="cache"}`,
+		`cached_request_duration_seconds_bucket{decision="miss"`,
+		`cached_shard_accounted_bytes{shard="0"}`,
+		"cached_reconcile_drift_total",
+	} {
+		if !strings.Contains(exposition, want) {
+			t.Errorf("/metrics exposition missing %s\nexposition:\n%s", want, exposition)
+		}
+	}
+	if strings.Contains(exposition, "file.txt") {
+		t.Errorf("/metrics exposition carries a per-file series:\n%s", exposition)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal SIGTERM: %v", err)
+	}
+	err = cmd.Wait()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		t.Fatalf("exit code after SIGTERM = %d, want 0 (stderr %q)", exitErr.ExitCode(), stderr.String())
+	}
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "admin listening") {
+		t.Errorf("child stderr missing the admin listening log: %q", stderr.String())
+	}
+}

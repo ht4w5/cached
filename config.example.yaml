@@ -31,6 +31,18 @@ log:
   level: info                   # debug | info | warn | error
   format: json                  # console for interactive use
 
+# The admin control plane: a SECOND listener (separate from the serving
+# listener) hosting /healthz (readiness), /metrics (Prometheus
+# exposition), and /api/* — force refresh, evict, flush, the retention
+# dump (/api/entries), the stats snapshot (/api/stats), and the
+# effective-config dump (/api/config). JSON responses; request-logged.
+# Omit `listen` to disable the admin listener entirely (and with it
+# /metrics). No authentication in v1: it is meant for the private
+# mirror VLAN — on shared hosts, bind it to loopback or a Unix socket.
+admin:
+  listen: 127.0.0.1:9090
+  # listen: unix:/run/cached/admin.sock   # the Unix-socket form
+
 # The in-memory cache: repeat downloads are answered from RAM with
 # Cached-Status: HIT, under a hard byte cap that no file size and no
 # concurrency can exceed. Retention is W-TinyLFU (ADR-0001): a small
@@ -101,6 +113,6 @@ cache:
 # path_regex, path_glob, size_above, size_below, and
 # path_type: file | dir | any (listings are matched as dir).
 
-# Later feature slices add their own sections to this schema (admin,
-# autoindex). Keys for those sections are already accepted in this
+# Later feature slices add their own sections to this schema
+# (autoindex). Keys for those sections are already accepted in this
 # file; their semantics arrive with the slices that own them.
