@@ -4,16 +4,16 @@ package httpapi
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/ht4w5/cached/internal/app"
 )
 
-// Handler adapts the file-serving use case to net/http. Origin files are
-// streamed with full download semantics (Range, conditional GETs, HEAD)
-// via http.ServeContent.
+// Handler adapts the file-serving use case to net/http. Cached bytes
+// are served from RAM over read-only views, bypassed files stream from
+// the origin, and both get full download semantics (Range, conditional
+// GETs, HEAD) via http.ServeContent. Every response carries its
+// decision in the Cached-Status header.
 type Handler struct {
 	files *app.FileServer
 }
@@ -38,14 +38,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer file.Content.Close()
-	w.Header().Set("ETag", ETag(file.ModTime, file.Size))
-	http.ServeContent(w, r, file.Name, file.ModTime, file.Content)
+	defer file.Close()
+
+	w.Header().Set("Cached-Status", string(file.Decision))
+	// Must be set before ServeContent so If-None-Match and If-Range are
+	// evaluated against it.
+	w.Header().Set("ETag", file.ETag)
+
+	cw := &countingWriter{ResponseWriter: w}
+	http.ServeContent(cw, r, file.Name, file.ModTime, file.Content)
+	h.files.Served(&file, cw.body)
 }
 
-// ETag returns the strong validator for an origin file: hexadecimal
-// mtime and size. Must be set before ServeContent so If-None-Match and
-// If-Range are evaluated against it.
-func ETag(modTime time.Time, size int64) string {
-	return fmt.Sprintf(`"%x-%x"`, modTime.Unix(), size)
+// countingWriter wraps a ResponseWriter to count the body bytes
+// actually delivered (headers excluded), so the bytes-served counters
+// reflect what left the process — including shortened ranges and empty
+// 304/HEAD bodies — rather than what was asked for.
+type countingWriter struct {
+	http.ResponseWriter
+	body int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.body += int64(n)
+	return n, err
 }
