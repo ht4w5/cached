@@ -72,3 +72,8 @@ The mtimes are fixed so the captured HTTP-dates are reproducible; apply with
 | `dists/stable`        | 2024-03-07T08:09:10Z | dir  |
 | `pool`                | 2024-03-06T07:08:09Z | dir  |
 | `empty`               | 2024-03-08T09:10:11Z | dir  |
+
+`empty/` is held in git via `empty/.gitkeep`: git cannot track an empty
+directory, and a hidden dotfile placeholder is invisible to autoindex
+listings (nginx and cached both hide dotfiles), so the goldens stay
+byte-exact on a fresh checkout and the tree matches what nginx saw.
