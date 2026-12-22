@@ -197,6 +197,56 @@ func TestRunServesFilesAndStopsOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestRepeatDownloadsAreServedFromRam(t *testing.T) {
+	// End to end through the real wiring — flags -> config -> cache ->
+	// handler: the warm-up request fills the cache, and every download
+	// after that is answered from RAM (the cache-core slice's headline
+	// behavior, observed at the process boundary).
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-r", repo, "-l", "unix:" + sock, "--cache-size", "1MiB"}, &stdout, &stderr)
+	}()
+
+	client := unixSocketClient(sock)
+	waitForServer(t, client, "http://cached/file.txt") // the filling request
+
+	for i := 0; i < 2; i++ {
+		resp, err := client.Get("http://cached/file.txt")
+		if err != nil {
+			t.Fatalf("GET %d: %v", i+1, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("GET %d: read body: %v", i+1, readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %d: status = %d, want 200", i+1, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cached-Status"); got != "HIT" {
+			t.Errorf("GET %d: Cached-Status = %q, want HIT", i+1, got)
+		}
+		if len(body) != 1000 {
+			t.Errorf("GET %d: body length = %d, want 1000", i+1, len(body))
+		}
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel")
+	}
+}
+
 // writeMainConfig writes a YAML config file and returns its path.
 func writeMainConfig(t *testing.T, body string) string {
 	t.Helper()

@@ -1,0 +1,104 @@
+package memorycache
+
+import (
+	"sync"
+	"sync/atomic"
+
+	"github.com/ht4w5/cached/internal/domain"
+)
+
+// shard is one fixed partition of the cache: its own lock, its own
+// retention policy, and its own byte quota (GLOSSARY: Shard). There is
+// no cross-shard eviction machinery — path-hash skew can strand at most
+// one shard's quota, a trade-off fixed by ADR-0002.
+type shard struct {
+	mu      sync.Mutex
+	entries map[string]*domain.Entry
+	policy  domain.Policy
+	acc     account
+
+	evictions atomic.Int64
+}
+
+func newShard(quota int64, policy domain.Policy) *shard {
+	return &shard{
+		entries: make(map[string]*domain.Entry),
+		policy:  policy,
+		acc:     account{quota: quota},
+	}
+}
+
+// reserve holds need bytes against the shard quota, evicting from the
+// retention order just enough to make room. False means the entry
+// cannot fit — it is larger than the shard's whole quota, or concurrent
+// reservations hold the rest — and the caller must not cache it.
+func (s *shard) reserve(need int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// An entry larger than the shard's whole quota can never fit;
+	// evicting to discover that would throw away hot data for nothing.
+	if need > s.acc.quota {
+		return false
+	}
+	if s.acc.total()+need <= s.acc.quota {
+		s.acc.reserved.Add(need)
+		return true
+	}
+	for s.acc.total()+need > s.acc.quota {
+		victim := s.policy.Victim()
+		if victim == nil {
+			return false // nothing left to evict and it still does not fit
+		}
+		s.evict(victim)
+	}
+	s.acc.reserved.Add(need)
+	return true
+}
+
+// evict removes one stored entry — map, policy, accounted bytes — and
+// counts it. Caller holds s.mu.
+func (s *shard) evict(e *domain.Entry) {
+	delete(s.entries, e.Key)
+	s.policy.Remove(e)
+	s.acc.accounted.Add(-accountedBytes(e.Key, int64(len(e.Bytes))))
+	s.evictions.Add(1)
+}
+
+// release returns a reservation the fill could not complete. The total
+// only decreases, so the cap invariant holds without the lock; the lock
+// keeps every accounting transition uniform.
+func (s *shard) release(need int64) {
+	s.mu.Lock()
+	s.acc.reserved.Add(-need)
+	s.mu.Unlock()
+}
+
+// commit stores the read bytes as the shard's entry for key, turning
+// the reservation into accounted bytes. A concurrent fill of the same
+// key may have committed first; the last committer wins and the earlier
+// entry's bytes are released.
+func (s *shard) commit(key string, value []byte, st domain.FileStat, need int64) *domain.Entry {
+	e := &domain.Entry{
+		Key:     key,
+		Bytes:   value,
+		Size:    st.Size,
+		ModTime: st.ModTime,
+		ETag:    domain.ETag(st.ModTime, st.Size),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.entries[key]; ok {
+		// A replaced entry is not an eviction: no counter, bytes freed.
+		delete(s.entries, key)
+		s.policy.Remove(old)
+		s.acc.accounted.Add(-accountedBytes(old.Key, int64(len(old.Bytes))))
+	}
+	s.entries[key] = e
+	s.policy.Insert(e, need)
+	// Reservation → accounted. The reservation is dropped first, so a
+	// lock-free observer sees at most a transient under-count mid-commit
+	// — the total never reads above the quota.
+	s.acc.reserved.Add(-need)
+	s.acc.accounted.Add(need)
+	return e
+}

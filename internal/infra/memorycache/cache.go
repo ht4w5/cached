@@ -1,0 +1,184 @@
+// Package memorycache implements domain.Cache: whole-file entries in
+// fixed shards, each with its own lock, retention policy, and byte
+// quota (GLOSSARY: Shard). The hard cap is enforced by reserve-before-
+// read accounting (ADR-0002): fills stat, atomically reserve, then read
+// at most the reserved size; reservations are released on failure and
+// entries dropped when the file grew mid-read, so total accounted plus
+// reserved bytes never exceed the cap — not transiently, not under
+// concurrent fills.
+package memorycache
+
+import (
+	"fmt"
+	"io"
+	"sync/atomic"
+
+	"github.com/ht4w5/cached/internal/domain"
+)
+
+// Options configures one cache.
+type Options struct {
+	// Cap is the hard byte cap on accounted+reserved bytes, never
+	// overridable by anything. Must be positive.
+	Cap int64
+
+	// Shards is the shard count; the per-shard quota is Cap/Shards.
+	// Must be at least 1.
+	Shards int
+
+	// NewPolicy builds one retention policy per shard. Nil selects the
+	// temporary always-admit LRU; ticket 04 passes the W-TinyLFU factory
+	// here instead — accounting and sharding stay untouched.
+	NewPolicy func() domain.Policy
+}
+
+// Cache is a sharded, hard-capped domain.Cache.
+type Cache struct {
+	shards []*shard
+
+	// Serving counters (decisions and bytes delivered) for the later
+	// admin/metrics slice; the memory counters live on the shards.
+	hits, misses, bypasses        atomic.Int64
+	bytesFromCache, bytesFromDisk atomic.Int64
+}
+
+// compile-time interface check.
+var _ domain.Cache = (*Cache)(nil)
+
+// New builds a cache of the configured shards under a hard cap. Each
+// shard owns a Cap/Shards byte quota: no cross-shard eviction machinery,
+// at the documented cost that path-hash skew can strand up to one
+// shard's quota.
+func New(opts Options) (*Cache, error) {
+	if opts.Cap <= 0 {
+		return nil, fmt.Errorf("cache cap must be positive (got %d)", opts.Cap)
+	}
+	if opts.Shards < 1 {
+		return nil, fmt.Errorf("cache shards must be at least 1 (got %d)", opts.Shards)
+	}
+	newPolicy := opts.NewPolicy
+	if newPolicy == nil {
+		newPolicy = func() domain.Policy { return newLRU() }
+	}
+	c := &Cache{shards: make([]*shard, opts.Shards)}
+	quota := opts.Cap / int64(opts.Shards)
+	for i := range c.shards {
+		c.shards[i] = newShard(quota, newPolicy())
+	}
+	return c, nil
+}
+
+// Lookup returns the entry stored under key and records the access
+// with the shard's retention policy.
+func (c *Cache) Lookup(key string) (*domain.Entry, bool) {
+	s := c.shard(key)
+	s.mu.Lock()
+	e, ok := s.entries[key]
+	if ok {
+		s.policy.Touch(e)
+	}
+	s.mu.Unlock()
+	return e, ok
+}
+
+// Fill reads the whole content of f into the cache under key,
+// reserve-before-read: stat, atomically reserve the accounted bytes,
+// read at most the reserved size, and only then store.
+func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("stat origin for fill %s: %w", key, err)
+	}
+	s := c.shard(key)
+	need := accountedBytes(key, st.Size)
+	s.mu.Lock()
+	admitted := s.policy.Admit(key, need)
+	s.mu.Unlock()
+	if !admitted {
+		return nil, false, nil // retention policy rejected the candidate
+	}
+	if !s.reserve(need) {
+		return nil, false, nil // cannot fit under the cap: not cached
+	}
+
+	// The read is bounded by the reservation: even a file that grows
+	// mid-read can never read more bytes than were held against the cap.
+	buf := make([]byte, st.Size)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		s.release(need)
+		return nil, false, fmt.Errorf("read origin for fill %s: %w", key, err)
+	}
+	if grew(f) { // one probe byte beyond the reserved size
+		s.release(need)
+		return nil, false, nil // grew mid-read: drop, do not cache wrong bytes
+	}
+	return s.commit(key, buf, st, need), true, nil
+}
+
+// grew reports whether f holds more bytes than were reserved — the file
+// grew between stat and read, so an entry would describe bytes that are
+// no longer the file's.
+func grew(f domain.File) bool {
+	var probe [1]byte
+	n, _ := f.Read(probe[:])
+	return n > 0
+}
+
+// RecordHit counts one completed HIT response served from e.
+func (c *Cache) RecordHit(e *domain.Entry, bodyBytes int64) {
+	c.hits.Add(1)
+	c.bytesFromCache.Add(bodyBytes)
+	e.RecordHit(bodyBytes)
+}
+
+// RecordMiss counts one completed MISS response: the filling request,
+// delivered from the freshly stored entry.
+func (c *Cache) RecordMiss(bodyBytes int64) {
+	c.misses.Add(1)
+	c.bytesFromCache.Add(bodyBytes)
+}
+
+// RecordBypass counts one completed BYPASS response streamed from the
+// origin.
+func (c *Cache) RecordBypass(bodyBytes int64) {
+	c.bypasses.Add(1)
+	c.bytesFromDisk.Add(bodyBytes)
+}
+
+// Stats snapshots the counters.
+func (c *Cache) Stats() domain.Stats {
+	st := domain.Stats{
+		Hits:                 c.hits.Load(),
+		Misses:               c.misses.Load(),
+		Bypasses:             c.bypasses.Load(),
+		BytesServedFromCache: c.bytesFromCache.Load(),
+		BytesServedFromDisk:  c.bytesFromDisk.Load(),
+	}
+	for _, s := range c.shards {
+		s.mu.Lock()
+		st.Entries += int64(len(s.entries))
+		s.mu.Unlock()
+		st.AccountedBytes += s.acc.accounted.Load()
+		st.ReservedBytes += s.acc.reserved.Load()
+		st.Evictions += s.evictions.Load()
+	}
+	return st
+}
+
+// shard maps a key to its fixed partition. FNV-1a: fast,
+// allocation-free, and stable across restarts so shard skew stays
+// comparable over time.
+func (c *Cache) shard(key string) *shard {
+	h := uint32(2166136261)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return c.shards[h%uint32(len(c.shards))]
+}
+
+// accountedBytes is the per-entry charge against the cap: key plus
+// value plus fixed struct overhead (ADR-0002).
+func accountedBytes(key string, size int64) int64 {
+	return int64(len(key)) + size + domain.EntryOverhead
+}

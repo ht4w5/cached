@@ -20,6 +20,7 @@ import (
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/httpapi"
 	"github.com/ht4w5/cached/internal/infra/logging"
+	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
 
 // version is overridable at build time with
@@ -119,8 +120,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	defer origin.Close()
 
+	cache, err := memorycache.New(memorycache.Options{
+		Cap:    cfg.Cache.MaxSize, // hard cap: never overridable
+		Shards: cfg.Cache.Shards,
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, "cached:", err)
+		return 1
+	}
+
 	srv := httpapi.New(
-		httpapi.NewHandler(app.NewFileServer(origin)),
+		httpapi.NewHandler(app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize)),
 		httpapi.Options{
 			ListenAddr:     cfg.Server.Listen,
 			UnixSocketMode: cfg.Server.UnixSocketMode,

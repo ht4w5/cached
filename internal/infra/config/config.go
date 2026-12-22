@@ -4,10 +4,11 @@
 // "30s", file modes like "0660") are parsed with clear, key-named errors
 // so a malformed file aborts startup instead of silently deploying.
 //
-// Sections owned by later feature slices (cache, admin, autoindex, rules)
-// are captured raw and must not break loading — their semantics and full
-// key sets arrive with those slices. Keys inside sections that exist
-// today (server, http, log) are strictly checked.
+// The cache section is typed by the cache-core slice (ticket 03); keys
+// inside it that belong to later cache slices are captured and ignored
+// until those slices ship. Sections owned by later feature slices (admin,
+// autoindex, rules) are captured raw and must not break loading — their
+// semantics and full key sets arrive with those slices.
 package config
 
 import (
@@ -42,7 +43,20 @@ const (
 	DefaultShutdownTimeout = 30 * time.Second
 	DefaultLogLevel        = "info"
 	DefaultLogFormat       = "json"
+
+	// DefaultCacheMaxSize is the hard-cap default: 1GiB keeps the
+	// testing footprint small; production raises it (quota 32–48GiB).
+	DefaultCacheMaxSize = 1 << 30
+	// DefaultCacheMaxEntrySize is the admission-cutoff default.
+	DefaultCacheMaxEntrySize = 1 << 30
+	// DefaultCacheShards partitions the cache; per-shard quota = cap/shards.
+	DefaultCacheShards = 32
 )
+
+// MaxCacheShards bounds cache.shards: shards are cheap but not free
+// (one lock and one retention policy each), and a typo'd million would
+// exhaust memory at startup.
+const MaxCacheShards = 4096
 
 // CLI carries the values of the config-overriding flags. An empty string
 // means the flag was not given, which is how precedence stays observable:
@@ -100,14 +114,23 @@ type Log struct {
 	Format string
 }
 
-// Cache carries the parts of the YAML `cache` section parsed by this
-// slice. Only max_size is read today; the full key set and all semantics
-// arrive with the cache slice.
+// Cache mirrors the YAML `cache` section as consumed by the cache-core
+// slice (ticket 03): the hard cap, the admission cutoff, and the shard
+// count. Later cache keys (retention, fills, freshness, sweeps) extend
+// this struct with their slices.
 type Cache struct {
-	// MaxSize is resolved from --cache-size / cache.max_size and parsed
-	// honestly, but consumed by nothing yet — the cache slice gives it
-	// semantics and its 1GiB default. 0 = unset.
+	// MaxSize is the hard memory cap in accounted+reserved bytes,
+	// resolved from --cache-size / cache.max_size. Never overridable by
+	// anything.
 	MaxSize int64
+
+	// MaxEntrySize is the admission cutoff: origin files larger than
+	// this are never cached (they stream, BYPASS).
+	MaxEntrySize int64
+
+	// Shards partitions the cache; each shard owns a cap/shards byte
+	// quota with its own lock.
+	Shards int
 }
 
 // Load resolves the effective configuration. A non-empty path must name
@@ -138,17 +161,18 @@ func Load(path string, cli CLI) (*Config, error) {
 	return cfg, nil
 }
 
-// fileConfig is the YAML file shape. Only sections whose semantics this
-// slice owns are typed; later slices extend it with their own sections.
+// fileConfig is the YAML file shape. Sections whose semantics a slice
+// owns are typed (server, http, log, cache); later slices extend the
+// typed structs with their own keys and keep unshipped sections raw.
 type fileConfig struct {
 	Server serverFile `yaml:"server"`
 	HTTP   httpFile   `yaml:"http"`
 	Log    logFile    `yaml:"log"`
+	Cache  cacheFile  `yaml:"cache"`
 
 	// Sections owned by later feature slices are captured raw: their
 	// semantics and full key sets arrive with those slices, so files
 	// written against them must not break loading here.
-	Cache     yaml.Node `yaml:"cache"` // only max_size is parsed today
 	Admin     yaml.Node `yaml:"admin"`
 	Autoindex yaml.Node `yaml:"autoindex"`
 	Rules     yaml.Node `yaml:"rules"`
@@ -202,11 +226,19 @@ func describeNode(node *yaml.Node) string {
 	}
 }
 
-// cacheFile reads only the cache keys with shipped parsing. The
-// sub-decode is lenient: sibling keys from later slices must not fail
-// validation here.
+// cacheFile mirrors the YAML `cache` section. The three keys shipped by
+// the cache-core slice are strict-parsed with key-named errors; keys
+// owned by later cache slices land in the inline map and are ignored
+// until their slices type them, so operator files written against the
+// full planned schema keep loading as each slice ships.
 type cacheFile struct {
-	MaxSize scalar `yaml:"max_size"`
+	MaxSize      scalar `yaml:"max_size"`
+	MaxEntrySize scalar `yaml:"max_entry_size"`
+	Shards       scalar `yaml:"shards"`
+
+	// Later holds every unrecognized cache key (admission_weight,
+	// sync_fill_max, revalidate_ttl, ...), raw and unused for now.
+	Later map[string]any `yaml:",inline"`
 }
 
 // logFile mirrors the YAML `log` section.
@@ -297,29 +329,58 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, err
 	}
 
-	// cache.max_size: parsed for --cache-size parity; unconsumed beyond
-	// that until the cache slice lands.
-	if file.Cache.Kind != 0 {
-		var c cacheFile
-		if err := file.Cache.Decode(&c); err != nil {
-			return nil, fmt.Errorf("cache: %w", err)
-		}
-		if c.MaxSize != "" {
-			n, err := ParseSize(string(c.MaxSize))
-			if err != nil {
-				return nil, fmt.Errorf("cache.max_size: %w", err)
-			}
-			cfg.Cache.MaxSize = n
-		}
+	// cache: the hard cap, the admission cutoff, and the shard count.
+	// Defaults sit under the file; --cache-size wins over both.
+	cfg.Cache = Cache{
+		MaxSize:      DefaultCacheMaxSize,
+		MaxEntrySize: DefaultCacheMaxEntrySize,
+		Shards:       DefaultCacheShards,
 	}
-	if cli.CacheSize != "" { // the flag wins over the file
-		n, err := ParseSize(cli.CacheSize)
+	if file.Cache.MaxSize != "" {
+		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
 		if err != nil {
-			return nil, fmt.Errorf("--cache-size: %w", err)
+			return nil, err
+		}
+		cfg.Cache.MaxSize = n
+	}
+	if file.Cache.MaxEntrySize != "" {
+		n, err := parseCacheSize("cache.max_entry_size", string(file.Cache.MaxEntrySize))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Cache.MaxEntrySize = n
+	}
+	if file.Cache.Shards != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(string(file.Cache.Shards)))
+		if err != nil || n < 1 || n > MaxCacheShards {
+			return nil, fmt.Errorf("cache.shards: invalid shard count %q (want 1..%d)",
+				string(file.Cache.Shards), MaxCacheShards)
+		}
+		cfg.Cache.Shards = n
+	}
+	if cli.CacheSize != "" { // the flag wins over the file and the default
+		n, err := parseCacheSize("--cache-size", cli.CacheSize)
+		if err != nil {
+			return nil, err
 		}
 		cfg.Cache.MaxSize = n
 	}
 	return cfg, validate(cfg)
+}
+
+// parseCacheSize parses one cache byte-size value with its key in every
+// error, so the operator sees which knob is at fault. Zero and negative
+// values can never hold an entry and are rejected rather than silently
+// deploying an all-BYPASS service.
+func parseCacheSize(key, raw string) (int64, error) {
+	n, err := ParseSize(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("%s: must be positive (got %q)", key, raw)
+	}
+	return n, nil
 }
 
 // validateLogLevel and validateLogFormat mirror what logging.New enforces

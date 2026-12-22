@@ -1,0 +1,55 @@
+package domain
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+// EntryOverhead is the fixed bytes charged per stored entry on top of
+// key and value (ADR-0002): it stands in for the entry struct, its map
+// slot, and its list node.
+const EntryOverhead = 256
+
+// Entry is one cached origin file: key, value bytes, the origin metadata
+// needed to serve it, and access stats (GLOSSARY: Entry). The value is
+// immutable after admission — nothing writes it again, and transport
+// layers must only wrap it in read-only views (a bytes.Reader). The
+// access stats mutate by design: they record what the entry delivered.
+type Entry struct {
+	// Key is the cache key: the root-relative origin name.
+	Key string
+	// Bytes is the whole cached value, a plain byte slice so the
+	// garbage collector never scans cached data.
+	Bytes []byte
+	// Size is the origin size at admission (== len(Bytes)).
+	Size int64
+	// ModTime is the origin modification time at admission.
+	ModTime time.Time
+	// ETag is the strong validator computed at admission.
+	ETag string
+
+	hits        atomic.Int64
+	bytesServed atomic.Int64
+}
+
+// RecordHit records one completed HIT response served from this entry:
+// Hits counts the responses that found it in cache, BytesServed the
+// body bytes those responses delivered. (The filling request's bytes
+// count only in the cache's aggregate MISS counters.)
+func (e *Entry) RecordHit(bodyBytes int64) {
+	e.hits.Add(1)
+	e.bytesServed.Add(bodyBytes)
+}
+
+// Hits returns how many responses were served from this entry.
+func (e *Entry) Hits() int64 { return e.hits.Load() }
+
+// BytesServed returns the body bytes delivered from this entry.
+func (e *Entry) BytesServed() int64 { return e.bytesServed.Load() }
+
+// ETag returns the strong validator for one origin state: hexadecimal
+// mtime and size, the format clients saw before the cache existed.
+func ETag(modTime time.Time, size int64) string {
+	return fmt.Sprintf(`"%x-%x"`, modTime.Unix(), size)
+}
