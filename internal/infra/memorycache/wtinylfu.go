@@ -1,0 +1,318 @@
+package memorycache
+
+import (
+	"container/list"
+	"fmt"
+	"math/bits"
+
+	"github.com/ht4w5/cached/internal/domain"
+)
+
+// Retention defaults and bounds (ADR-0001). The defaults match the
+// spec's YAML prototype; the bounds keep typos from building absurd
+// structures at startup.
+const (
+	// DefaultWindowRatio is the window's share of the shard quota: the
+	// small burst absorber that receives all new entries.
+	DefaultWindowRatio = 0.01
+	// DefaultProtectedRatio is the protected share of the main space;
+	// probation gets the rest.
+	DefaultProtectedRatio = 0.80
+	// DefaultSketchWidthBits sizes the cache-wide sketch: 4 rows ×
+	// 2^bits 4-bit counters. With 32 shards that is ~16MiB total.
+	DefaultSketchWidthBits = 22
+	// MinSketchWidthBits keeps the sketch wide enough to be a sketch at
+	// all; MaxSketchWidthBits keeps a typo from allocating gibibytes.
+	MinSketchWidthBits = 4
+	MaxSketchWidthBits = 30
+)
+
+// weightUnit is the traffic unit of the byte-weighted sketch
+// increments (ADR-0001): 64KiB per unit.
+const weightUnit = 1 << 16
+
+// retentionOptions is one cache's resolved retention configuration.
+type retentionOptions struct {
+	windowRatio     float64
+	protectedRatio  float64
+	sketchWidthBits int // effective, per-shard width
+	weight          domain.AdmissionWeight
+}
+
+// resolveRetention validates Options' retention fields, filling in the
+// defaults for zero values so the cache-core callers (Options{Cap,
+// Shards}) keep building unchanged.
+func resolveRetention(o Options) (retentionOptions, error) {
+	ro := retentionOptions{
+		windowRatio:     o.WindowRatio,
+		protectedRatio:  o.ProtectedRatio,
+		sketchWidthBits: o.SketchWidthBits,
+		weight:          o.AdmissionWeight,
+	}
+	if ro.windowRatio == 0 {
+		ro.windowRatio = DefaultWindowRatio
+	} else if ro.windowRatio < 0 || ro.windowRatio >= 1 {
+		return ro, fmt.Errorf("cache window_ratio must be between 0 and 1 exclusive (got %g)", o.WindowRatio)
+	}
+	if ro.protectedRatio == 0 {
+		ro.protectedRatio = DefaultProtectedRatio
+	} else if ro.protectedRatio < 0 || ro.protectedRatio > 1 {
+		return ro, fmt.Errorf("cache protected_ratio must be between 0 and 1 inclusive (got %g)", o.ProtectedRatio)
+	}
+	if ro.sketchWidthBits == 0 {
+		ro.sketchWidthBits = DefaultSketchWidthBits
+	} else if ro.sketchWidthBits < MinSketchWidthBits || ro.sketchWidthBits > MaxSketchWidthBits {
+		return ro, fmt.Errorf("cache sketch_width_bits must be %d..%d (got %d)",
+			MinSketchWidthBits, MaxSketchWidthBits, o.SketchWidthBits)
+	}
+	switch ro.weight {
+	case "":
+		ro.weight = domain.WeightHybrid
+	case domain.WeightRequests, domain.WeightBytes, domain.WeightHybrid:
+	default:
+		return ro, fmt.Errorf("cache admission_weight must be requests, bytes, or hybrid (got %q)", o.AdmissionWeight)
+	}
+	return ro, nil
+}
+
+// segment identifies which ordered list one entry lives in.
+type segment uint8
+
+const (
+	segWindow segment = iota
+	segProbation
+	segProtected
+)
+
+// wtnode is one entry's policy bookkeeping.
+type wtnode struct {
+	seg       segment
+	el        *list.Element
+	accounted int64
+}
+
+// wtinylfu is one shard's W-TinyLFU retention policy (ADR-0001): a
+// small window LRU receives all new entries and absorbs bursts; the
+// main space is a segmented LRU (probation/protected) a hit in
+// probation promotes out of; eviction yields the window tail, then the
+// probation tail, then the protected tail; and a candidate for a full
+// shard must beat the victim's sketch estimate to be stored at all —
+// the one-hit tail streams BYPASS while ultra-hot metadata stays
+// permanently resident.
+//
+// Segment budgets are soft: the window hands its tail to main and
+// protected demotes its tail to probation when over budget, but
+// nothing is evicted for budget reasons alone — eviction stays
+// demand-driven by the shard's reservation, in segment order.
+type wtinylfu struct {
+	quota  int64
+	weight domain.AdmissionWeight
+	sketch countMinSketch
+
+	window    *list.List // front = most recent
+	probation *list.List
+	protected *list.List
+	nodes     map[*domain.Entry]*wtnode
+
+	windowBytes, probationBytes, protectedBytes int64
+	windowBudget, protectedBudget               int64
+}
+
+// compile-time interface check.
+var _ domain.Policy = (*wtinylfu)(nil)
+
+func newWTinyLFU(quota int64, ro retentionOptions) *wtinylfu {
+	p := &wtinylfu{
+		quota:     quota,
+		weight:    ro.weight,
+		sketch:    newCountMinSketch(ro.sketchWidthBits),
+		window:    list.New(),
+		probation: list.New(),
+		protected: list.New(),
+		nodes:     make(map[*domain.Entry]*wtnode),
+	}
+	p.windowBudget = int64(float64(quota) * ro.windowRatio)
+	p.protectedBudget = int64(float64(quota-p.windowBudget) * ro.protectedRatio)
+	return p
+}
+
+// Admit records the access — rejected candidates still count, so their
+// next request ranks higher — then decides. Storing is free while the
+// shard can hold the candidate without evicting anyone: the window
+// absorbs it. Otherwise the candidate may displace only the next
+// eviction victim, and only by beating that victim's estimate. One
+// comparison per admission, as in W-TinyLFU: when a fill needs several
+// victims, the first (the eviction order's tail) is the representative
+// guard. Reservations in flight are invisible here; the shard's
+// reserve-before-read accounting stays the authority and refuses what
+// this test let through.
+func (p *wtinylfu) Admit(key string, accounted int64) bool {
+	p.sketch.add(key, p.accessWeight(accounted))
+	if p.held()+accounted <= p.quota {
+		return true
+	}
+	victim := p.Victim()
+	if victim == nil {
+		return true // nothing stored: nothing to protect
+	}
+	return p.sketch.estimate(key) > p.sketch.estimate(victim.Key)
+}
+
+// Insert adds a newly stored entry to the window — every new entry
+// starts there (GLOSSARY: Window) — then hands the window's tail to
+// the main space while the window is over budget.
+func (p *wtinylfu) Insert(e *domain.Entry, accounted int64) {
+	n := &wtnode{seg: segWindow, el: p.window.PushFront(e), accounted: accounted}
+	p.nodes[e] = n
+	p.windowBytes += accounted
+	p.spill()
+}
+
+// spill graduates window-tail entries into probation while the window
+// exceeds its budget. A tail at least as hot as main's own tail moves;
+// a colder tail stays put and is the next eviction victim — the window
+// keeps the junk a storm pushed into it, and main stays clean.
+func (p *wtinylfu) spill() {
+	for p.windowBytes > p.windowBudget && p.window.Len() > 0 {
+		el := p.window.Back()
+		cand := el.Value.(*domain.Entry)
+		mainTail := p.mainTail()
+		if mainTail != nil && p.sketch.estimate(cand.Key) < p.sketch.estimate(mainTail.Key) {
+			return
+		}
+		n := p.nodes[cand]
+		p.window.Remove(el)
+		p.windowBytes -= n.accounted
+		n.el = p.probation.PushFront(cand)
+		n.seg = segProbation
+		p.probationBytes += n.accounted
+	}
+}
+
+// Touch records one access. A hit in probation is the promotion into
+// protected (GLOSSARY: Probation/Protected); protected over budget
+// demotes its tail back to probation.
+func (p *wtinylfu) Touch(e *domain.Entry) {
+	n, ok := p.nodes[e]
+	if !ok {
+		return
+	}
+	p.sketch.add(e.Key, p.accessWeight(n.accounted))
+	switch n.seg {
+	case segWindow:
+		p.window.MoveToFront(n.el)
+	case segProtected:
+		p.protected.MoveToFront(n.el)
+	case segProbation:
+		p.probation.Remove(n.el)
+		p.probationBytes -= n.accounted
+		n.el = p.protected.PushFront(e)
+		n.seg = segProtected
+		p.protectedBytes += n.accounted
+		// Keep protected within its budget: the tail demotes. The
+		// just-promoted entry stays — it is at the front.
+		for p.protectedBytes > p.protectedBudget && p.protected.Len() > 1 {
+			el := p.protected.Back()
+			demoted := el.Value.(*domain.Entry)
+			dn := p.nodes[demoted]
+			p.protected.Remove(el)
+			p.protectedBytes -= dn.accounted
+			dn.el = p.probation.PushFront(demoted)
+			dn.seg = segProbation
+			p.probationBytes += dn.accounted
+		}
+	}
+}
+
+// Remove forgets e: it was evicted, replaced, or invalidated.
+func (p *wtinylfu) Remove(e *domain.Entry) {
+	n, ok := p.nodes[e]
+	if !ok {
+		return
+	}
+	switch n.seg {
+	case segWindow:
+		p.window.Remove(n.el)
+		p.windowBytes -= n.accounted
+	case segProbation:
+		p.probation.Remove(n.el)
+		p.probationBytes -= n.accounted
+	case segProtected:
+		p.protected.Remove(n.el)
+		p.protectedBytes -= n.accounted
+	}
+	delete(p.nodes, e)
+}
+
+// Victim returns the next entry to evict: the window tail, then the
+// probation tail, then the protected tail — the freshest entries die
+// first, the proven ones last.
+func (p *wtinylfu) Victim() *domain.Entry {
+	for _, l := range []*list.List{p.window, p.probation, p.protected} {
+		if el := l.Back(); el != nil {
+			return el.Value.(*domain.Entry)
+		}
+	}
+	return nil
+}
+
+// mainTail is the main space's own eviction candidate: the probation
+// tail, or the protected tail when probation is empty.
+func (p *wtinylfu) mainTail() *domain.Entry {
+	if el := p.probation.Back(); el != nil {
+		return el.Value.(*domain.Entry)
+	}
+	if el := p.protected.Back(); el != nil {
+		return el.Value.(*domain.Entry)
+	}
+	return nil
+}
+
+// held is the accounted bytes of everything this policy tracks; it
+// mirrors the shard's accounted counter, which mutates only under the
+// same lock.
+func (p *wtinylfu) held() int64 {
+	return p.windowBytes + p.probationBytes + p.protectedBytes
+}
+
+// accessWeight is one access's sketch increment (ADR-0001). The
+// accounted size stands in for the access's byte volume; increments
+// are at least 1 so small files still rank, and the sketch saturates
+// anything larger.
+func (p *wtinylfu) accessWeight(accounted int64) uint8 {
+	units := uint64(accounted / weightUnit)
+	switch p.weight {
+	case domain.WeightBytes:
+		if units == 0 {
+			return 1
+		}
+		if units > 15 {
+			units = 15
+		}
+		return uint8(units)
+	case domain.WeightHybrid:
+		if units == 0 {
+			return 1
+		}
+		return uint8(min(uint64(bits.Len64(units)), 15)) // 1 + floor(log2)
+	default: // domain.WeightRequests
+		return 1
+	}
+}
+
+// sketchWidthFor resolves the cache-wide sketch width into one
+// per-shard width: each shard sees about 1/shards of the keys, so the
+// per-shard sketches share the configured cell budget — the cache-wide
+// footprint stays ~4 rows × 2^widthBits × 4 bits whatever the shard
+// count, instead of multiplying it out.
+func sketchWidthFor(widthBits, shards int) int {
+	if shards <= 1 {
+		return widthBits
+	}
+	shift := uint(bits.Len(uint(shards - 1))) // ceil(log2(shards))
+	w := widthBits - int(shift)
+	if w < MinSketchWidthBits {
+		w = MinSketchWidthBits
+	}
+	return w
+}
