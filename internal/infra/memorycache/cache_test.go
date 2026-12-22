@@ -9,7 +9,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,6 +351,132 @@ func TestRecordAccumulatesDecisionAndEntryStats(t *testing.T) {
 	}
 	if st.BytesServedFromDisk != 4000 {
 		t.Errorf("bytes served from disk = %d, want 4000", st.BytesServedFromDisk)
+	}
+}
+
+func TestConcurrentFillsHoldCapInvariantAndZeroDrift(t *testing.T) {
+	// The hard cap is the ticket's core promise: under fuzzed
+	// concurrent fills — duplicate keys, over-quota candidates, injected
+	// read errors, files that grow mid-read — the total accounted plus
+	// reserved bytes must never exceed the cap, and once the dust
+	// settles the counters must exactly match a recomputation from the
+	// entries actually stored: zero accounting drift.
+	const (
+		cap    = 4096
+		shards = 4 // per-shard quota 1024
+		keys   = 200
+	)
+	cache := newCache(t, cap, shards)
+
+	// Invariant sampler: poll the seam while the fills run. Every
+	// observed total must stay within the cap — not transiently over,
+	// not under concurrency.
+	stop := make(chan struct{})
+	breach := make(chan domain.Stats, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			st := cache.Stats()
+			if st.AccountedBytes+st.ReservedBytes > cap {
+				select {
+				case breach <- st:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(1, uint64(w+2))) // one RNG per worker: *Rand is not concurrency-safe
+			for i := 0; i < 150; i++ {
+				key := fmt.Sprintf("pool/%d.deb", rng.IntN(keys)) // shared across workers
+				size := 1 + rng.Int64N(1200)
+				f := &fakeFile{content: value(int(size)), size: size, errAt: -1, err: io.ErrClosedPipe}
+				readFails := false
+				switch rng.IntN(11) {
+				case 0: // read fails partway: reservation must be released
+					f.errAt = int(rng.Int64N(size))
+					readFails = true
+				case 1: // grew between stat and read: fill must be dropped
+					f.size = size / 2
+				}
+				entry, stored, err := cache.Fill(key, f)
+				if readFails {
+					// The scripted failure produces either a read error or a
+					// pre-read refusal; it must never store. The deterministic
+					// test above owns the error-path assertions; here the point
+					// is exercising release paths under concurrency.
+					if stored {
+						t.Errorf("fill %s: stored despite a scripted read failure", key)
+						return
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("fill %s: unexpected error: %v", key, err)
+					return
+				}
+				if stored {
+					// Under eviction pressure the entry may already be gone by
+					// now — that is legitimate; the deterministic tests above pin
+					// lookup semantics. Here RecordHit and Lookup exist to race
+					// the eviction and accounting paths.
+					if rng.IntN(4) == 0 {
+						cache.RecordHit(entry, int64(len(entry.Bytes)))
+					}
+					if e, ok := cache.Lookup(key); ok && e.Key != key {
+						t.Errorf("lookup %s returned entry for %q", key, e.Key)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+
+	select {
+	case st := <-breach:
+		t.Fatalf("cap invariant broken: accounted+reserved = %d over cap %d",
+			st.AccountedBytes+st.ReservedBytes, cap)
+	default:
+	}
+
+	// Zero drift: no reservation survived (every failure path released),
+	// and the counters equal a recomputation from the stored entries.
+	st := cache.Stats()
+	if st.ReservedBytes != 0 {
+		t.Errorf("reserved bytes after all fills = %d, want 0 (no leaked reservations)", st.ReservedBytes)
+	}
+	var (
+		actual  int64
+		present int64
+	)
+	for i := 0; i < keys; i++ {
+		e, ok := cache.Lookup(fmt.Sprintf("pool/%d.deb", i))
+		if !ok {
+			continue
+		}
+		present++
+		actual += accountedBytes(e.Key, int64(len(e.Bytes)))
+	}
+	if actual != st.AccountedBytes {
+		t.Errorf("accounted drift: recomputed %d from stored entries, counters say %d", actual, st.AccountedBytes)
+	}
+	if present != st.Entries {
+		t.Errorf("entry count drift: recomputed %d present entries, counters say %d", present, st.Entries)
+	}
+	if st.AccountedBytes > cap {
+		t.Errorf("accounted bytes = %d exceeds the cap %d", st.AccountedBytes, cap)
 	}
 }
 
