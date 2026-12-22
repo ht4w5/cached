@@ -134,8 +134,41 @@ type fileConfig struct {
 }
 
 type serverFile struct {
-	Listen string `yaml:"listen"`
-	Root   string `yaml:"root"`
+	Listen         string `yaml:"listen"`
+	Root           string `yaml:"root"`
+	UnixSocketMode scalar `yaml:"unix_socket_mode"`
+}
+
+// scalar captures a YAML scalar of string or int tag as raw text, so
+// human forms like "30s", "16KiB", and unquoted 0660 all load, and
+// interpretation — with a key-named error — happens at validation time.
+// Booleans, sequences, and maps are rejected where they appear.
+type scalar string
+
+func (s *scalar) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: want a scalar value, got a %s", node.Line, describeNode(node))
+	}
+	switch node.Tag {
+	case "!!str", "!!int":
+		*s = scalar(node.Value)
+		return nil
+	default:
+		return fmt.Errorf("line %d: invalid value %q", node.Line, node.Value)
+	}
+}
+
+func describeNode(node *yaml.Node) string {
+	switch node.Kind {
+	case yaml.SequenceNode:
+		return "sequence"
+	case yaml.MappingNode:
+		return "mapping"
+	case yaml.AliasNode:
+		return "alias"
+	default:
+		return fmt.Sprintf("node of kind %d", node.Kind)
+	}
 }
 
 // readFileConfig decodes one strict YAML document into out. The path is
@@ -180,7 +213,24 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		},
 		Log: Log{Level: DefaultLogLevel, Format: DefaultLogFormat},
 	}
+	if file.Server.UnixSocketMode != "" {
+		mode, err := parseMode("server.unix_socket_mode", string(file.Server.UnixSocketMode))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Server.UnixSocketMode = mode
+	}
 	return cfg, validate(cfg)
+}
+
+// parseMode reads an octal file mode like "0660". Values above 0777
+// (setuid/sticky) are meaningless on a socket and rejected.
+func parseMode(key, s string) (fs.FileMode, error) {
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v > 0o777 {
+		return 0, fmt.Errorf("%s: invalid file mode %q (want octal, e.g. \"0660\")", key, s)
+	}
+	return fs.FileMode(v), nil
 }
 
 // validate fail-fasts on values that could never serve: a malformed

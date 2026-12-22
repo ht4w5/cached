@@ -144,6 +144,104 @@ func TestLoadRejectsBadListenAddress(t *testing.T) {
 	}
 }
 
+func TestLoadServerSectionFromYAML(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  listen: unix:/run/cached/cached.sock
+  root: /srv/mirror
+  unix_socket_mode: "0600"
+`)
+
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/run/cached/cached.sock" {
+		t.Errorf("listen = %q, want the file's value", cfg.Server.Listen)
+	}
+	if cfg.Server.Root != "/srv/mirror" {
+		t.Errorf("root = %q, want the file's value", cfg.Server.Root)
+	}
+	if cfg.Server.UnixSocketMode != 0o600 {
+		t.Errorf("unix socket mode = %o, want 600", cfg.Server.UnixSocketMode)
+	}
+	if cfg.SourcePath != path {
+		t.Errorf("SourcePath = %q, want %q", cfg.SourcePath, path)
+	}
+}
+
+func TestLoadAcceptsUnquotedOctalSocketMode(t *testing.T) {
+	path := writeConfig(t, "server:\n  unix_socket_mode: 0644\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.UnixSocketMode != 0o644 {
+		t.Errorf("unix socket mode = %o, want 644 (octal, not decimal)", cfg.Server.UnixSocketMode)
+	}
+}
+
+func TestLoadInvalidUnixSocketModeFails(t *testing.T) {
+	for _, body := range []string{
+		"server:\n  unix_socket_mode: \"0999\"\n", // 9 is not an octal digit
+		"server:\n  unix_socket_mode: \"abc\"\n",
+		"server:\n  unix_socket_mode: \"17777\"\n", // setuid etc. is meaningless on a socket
+	} {
+		_, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", body)
+		}
+		if !strings.Contains(err.Error(), "server.unix_socket_mode") {
+			t.Errorf("Load(%q) error = %q, want naming server.unix_socket_mode", body, err)
+		}
+	}
+}
+
+func TestLoadListenPrecedenceFlagOverConfigOverDefault(t *testing.T) {
+	path := writeConfig(t, "server:\n  listen: unix:/from-config.sock\n")
+
+	// Flag beats config.
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", Listen: "127.0.0.1:9090"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "127.0.0.1:9090" {
+		t.Errorf("listen = %q, want the flag value", cfg.Server.Listen)
+	}
+
+	// Config beats default.
+	cfg, err = Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != "unix:/from-config.sock" {
+		t.Errorf("listen = %q, want the file's value", cfg.Server.Listen)
+	}
+
+	// Neither: the built-in default.
+	empty := writeConfig(t, "server:\n  root: /srv/mirror\n")
+	cfg, err = Load(empty, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Listen != DefaultListen {
+		t.Errorf("listen = %q, want %q", cfg.Server.Listen, DefaultListen)
+	}
+}
+
+func TestLoadRootFlagBeatsYAMLRoot(t *testing.T) {
+	path := writeConfig(t, "server:\n  root: /from-config\n")
+
+	cfg, err := Load(path, CLI{Root: "/from-flag"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Root != "/from-flag" {
+		t.Errorf("root = %q, want the flag value", cfg.Server.Root)
+	}
+}
+
 func TestParseSize(t *testing.T) {
 	const gib = 1 << 30
 	tests := []struct {
