@@ -9,7 +9,7 @@ don't cost a readdir sweep per request. nginx-era behaviors carry over: slash re
 **Blocked by:** 05 (freshness machinery for dir-mtime revalidation), 07 (path rules — listings are
 matched by `path_type: dir` rules).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `autoindex.mode: html` renders a clean human-readable listing; `json` emits nginx-`autoindex_format json`-compatible output — array of `{name, type, mtime, size}`, dirs with trailing `/`, `type: directory|file`, HTTP-date mtime, size as string with `-` for directories
 - [ ] JSON compatibility is proven against a committed golden fixture captured from real nginx output — no nginx needed in CI

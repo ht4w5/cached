@@ -8,7 +8,7 @@ stance; README warning arrives with deploy artifacts).
 
 **Blocked by:** 05 (refresh semantics), 06 (fill counters), 07 (config dump incl. compiled rules).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `admin.listen` hosts `/healthz`, `/metrics`, and `/api/*`; JSON responses; zerolog request log on the admin router
 - [ ] `POST /api/refresh?path=<rel>`: cached+changed → evict + refill via the normal pipeline, returns immediately — `status: refreshed | refreshing | not_cached`; not cached → `not_cached` no-op
