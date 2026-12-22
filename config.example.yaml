@@ -43,10 +43,14 @@ cache:
                                 # (quota 32–48GiB, with GOMEMLIMIT above it).
   max_entry_size: 1GiB          # admission cutoff: larger origin files stream (BYPASS)
                                 # and are never stored
+  sync_fill_max: 4MiB           # fill-mode cutoff: misses at or below it fill while the
+                                # request waits (MISS from RAM); larger misses stream
+                                # immediately (BYPASS) while one background loader
+                                # fills the entry — a later request HITs
   shards: 32                    # fixed partition count; per-shard quota = max_size/shards
-  window_ratio: 0.01             # W-TinyLFU window fraction of each shard's quota: the
+  window_ratio: 0.01            # W-TinyLFU window fraction of each shard's quota: the
                                 # burst absorber all new entries land in
-  protected_ratio: 0.80          # main-space split: probation gets the rest; a second
+  protected_ratio: 0.80         # main-space split: probation gets the rest; a second
                                 # hit promotes probation -> protected
   sketch_width_bits: 22         # cache-wide frequency sketch: 4 rows x 2^22 4-bit
                                 # counters (~16MiB total, shared across shards);
@@ -58,8 +62,8 @@ cache:
   revalidate_ttl: 0s            # freshness window (ticket 05): 0 = every hit revalidates with a
                                 # cheap origin stat (size+mtime); positive (e.g. 5s) batches the
                                 # stats for very high QPS at the cost of bounded staleness
-  # Later cache slices add their own keys here (fill modes, sweeps).
-  # Those keys are accepted but inactive until their slices ship.
+  # Later cache slices add their own keys here (sweeps). Those keys
+  # are accepted but inactive until their slices ship.
 
 # Later feature slices add their own sections to this schema (admin,
 # autoindex, rules). Keys for those sections are already accepted in this

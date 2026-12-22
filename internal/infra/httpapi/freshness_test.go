@@ -25,7 +25,9 @@ import (
 // newFreshnessServer starts the real handler over a fixture repository
 // the test owns, so it can mutate files between requests. The origin is
 // wrapped in a counting source; revalidateTTL is the freshness window
-// (0 = revalidate every hit, the default).
+// (0 = revalidate every hit, the default). syncFillMax sits at the
+// admission cutoff, keeping every fixture refill in sync territory —
+// a revalidation mismatch refills and answers STALE from RAM.
 func newFreshnessServer(t *testing.T, revalidateTTL time.Duration) (*httptest.Server, *countingSource, *memorycache.Cache, string) {
 	t.Helper()
 	root := newFixtureRepo(t)
@@ -39,8 +41,10 @@ func newFreshnessServer(t *testing.T, revalidateTTL time.Duration) (*httptest.Se
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, 1<<30, revalidateTTL)))
+	files := app.NewFileServer(src, cache, 1<<30, 1<<30, revalidateTTL)
+	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { drainLoaders(files) })
 	return srv, src, cache, root
 }
 
@@ -108,11 +112,13 @@ func TestChangedFileServesStaleFreshBytesThenHit(t *testing.T) {
 	if got := resp.Header.Get("Last-Modified"); got != newMod.Format(http.TimeFormat) {
 		t.Errorf("STALE Last-Modified = %q, want the new state's %q", got, newMod.Format(http.TimeFormat))
 	}
-	// The STALE flow: one revalidation stat, one origin read for the
-	// refill — and the old entry is gone (a new entry owns the path;
-	// entries are immutable, never mutated in place).
-	if got := src.stats.Load(); got != statsAfterMiss+1 {
-		t.Errorf("origin stats across STALE = %d, want %d (one revalidation)", got, statsAfterMiss+1)
+	// The STALE flow: one revalidation stat, then the refill through the
+	// normal stat-first fill pipeline (one more stat for the mode
+	// decision) and one origin read for the fill — and the old entry is
+	// gone (a new entry owns the path; entries are immutable, never
+	// mutated in place).
+	if got := src.stats.Load(); got != statsAfterMiss+2 {
+		t.Errorf("origin stats across STALE = %d, want %d (one revalidation plus the refill's mode stat)", got, statsAfterMiss+2)
 	}
 	if got := src.opens.Load(); got != opensAfterMiss+1 {
 		t.Errorf("origin opens across STALE = %d, want %d (one refill read)", got, opensAfterMiss+1)
@@ -159,8 +165,8 @@ func TestHitRevalidatesViaStatWithoutOriginRead(t *testing.T) {
 	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
 		t.Fatalf("warm-up GET Cached-Status = %q, want MISS", got)
 	}
-	if got := src.stats.Load(); got != 0 {
-		t.Fatalf("origin stats after the fill = %d, want 0 (admission stats the open handle)", got)
+	if got := src.stats.Load(); got != 1 {
+		t.Fatalf("origin stats after the fill = %d, want 1 (the miss's mode-decision stat; the fill itself stats the open handle)", got)
 	}
 	opensAfterMiss := src.opens.Load()
 
@@ -175,8 +181,8 @@ func TestHitRevalidatesViaStatWithoutOriginRead(t *testing.T) {
 		if got := src.opens.Load(); got != opensAfterMiss {
 			t.Errorf("GET %d origin opens = %d, want %d (revalidation never reads the origin)", i, got, opensAfterMiss)
 		}
-		if got := src.stats.Load(); got != i {
-			t.Errorf("GET %d origin stats = %d, want %d (every hit revalidates)", i, got, i)
+		if got := src.stats.Load(); got != 1+i {
+			t.Errorf("GET %d origin stats = %d, want %d (every hit revalidates)", i, got, 1+i)
 		}
 	}
 }
@@ -192,12 +198,12 @@ func TestRevalidateTTLBatchesStats(t *testing.T) {
 	const ttl = 2 * time.Second
 	srv, src, _, root := newFreshnessServer(t, ttl)
 
-	resp, _ := get(t, srv, "/file.txt") // MISS; admission is a validation
+	resp, _ := get(t, srv, "/file.txt") // MISS; the fill stamps the first validation
 	if got := resp.Header.Get("Cached-Status"); got != "MISS" {
 		t.Fatalf("warm-up GET Cached-Status = %q, want MISS", got)
 	}
-	if got := src.stats.Load(); got != 0 {
-		t.Fatalf("origin stats after the fill = %d, want 0 (admission stats the open handle)", got)
+	if got := src.stats.Load(); got != 1 {
+		t.Fatalf("origin stats after the fill = %d, want 1 (the miss's mode-decision stat; the fill itself stats the open handle)", got)
 	}
 
 	// Within the window: hits trust the fill's validation.
@@ -209,7 +215,7 @@ func TestRevalidateTTLBatchesStats(t *testing.T) {
 		if string(body) != fileContent() {
 			t.Error("in-window HIT served bytes that differ from the origin content")
 		}
-		if got := src.stats.Load(); got != 0 {
+		if got := src.stats.Load(); got != 1 {
 			t.Fatalf("in-window GET %d stat the origin (%d stats), want the window to batch them", i, got)
 		}
 	}
@@ -226,8 +232,8 @@ func TestRevalidateTTLBatchesStats(t *testing.T) {
 	if string(body) != fileContent() {
 		t.Error("in-window HIT after the change served neither the previous fill's bytes")
 	}
-	if got := src.stats.Load(); got != 0 {
-		t.Fatalf("in-window GET after the change stat the origin (%d stats), want 0", got)
+	if got := src.stats.Load(); got != 1 {
+		t.Fatalf("in-window GET after the change stat the origin (%d stats), want only the miss's stat", got)
 	}
 
 	// After the window expires, the next hit revalidates: the mismatch
@@ -240,8 +246,8 @@ func TestRevalidateTTLBatchesStats(t *testing.T) {
 	if string(body) != newContent {
 		t.Error("post-window GET served bytes that are not the new origin content")
 	}
-	if got := src.stats.Load(); got != 1 {
-		t.Errorf("origin stats = %d, want 1 (exactly one stat: the post-window revalidation)", got)
+	if got := src.stats.Load(); got != 3 {
+		t.Errorf("origin stats = %d, want 3 (the miss's stat, the post-window revalidation, and the refill's mode stat)", got)
 	}
 
 	// The refill re-arms the window: the next hit batches again.
@@ -252,8 +258,8 @@ func TestRevalidateTTLBatchesStats(t *testing.T) {
 	if string(body) != newContent {
 		t.Error("GET after STALE served bytes that are not the new origin content")
 	}
-	if got := src.stats.Load(); got != 1 {
-		t.Errorf("origin stats = %d, want 1 (the refill re-armed the window)", got)
+	if got := src.stats.Load(); got != 3 {
+		t.Errorf("origin stats = %d, want 3 (the refill re-armed the window)", got)
 	}
 }
 

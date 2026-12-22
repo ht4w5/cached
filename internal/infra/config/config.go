@@ -52,6 +52,10 @@ const (
 	DefaultCacheMaxSize = 1 << 30
 	// DefaultCacheMaxEntrySize is the admission-cutoff default.
 	DefaultCacheMaxEntrySize = 1 << 30
+	// DefaultCacheSyncFillMax is the sync-fill cutoff default: misses at
+	// or below it fill synchronously; larger ones stream immediately
+	// (BYPASS) while one background loader fills the entry.
+	DefaultCacheSyncFillMax = 4 << 20
 	// DefaultCacheShards partitions the cache; per-shard quota = cap/shards.
 	DefaultCacheShards = 32
 
@@ -124,10 +128,10 @@ type Log struct {
 }
 
 // Cache mirrors the YAML `cache` section: the hard cap, the admission
-// cutoff, the shard count (ticket 03), the retention knobs of the
-// W-TinyLFU policy (ticket 04, ADR-0001), and the freshness window
-// (ticket 05). Later cache keys (fill modes, sweeps) extend this
-// struct with their slices.
+// cutoff, the sync-fill cutoff (ticket 06), the shard count (ticket
+// 03), the retention knobs of the W-TinyLFU policy (ticket 04,
+// ADR-0001), and the freshness window (ticket 05). Later cache keys
+// (sweeps) extend this struct with their slices.
 type Cache struct {
 	// MaxSize is the hard memory cap in accounted+reserved bytes,
 	// resolved from --cache-size / cache.max_size. Never overridable by
@@ -137,6 +141,11 @@ type Cache struct {
 	// MaxEntrySize is the admission cutoff: origin files larger than
 	// this are never cached (they stream, BYPASS).
 	MaxEntrySize int64
+
+	// SyncFillMax is the sync-fill cutoff: misses at or below it fill
+	// synchronously (the request waits, then serves from RAM); larger
+	// misses stream immediately while a background loader fills.
+	SyncFillMax int64
 
 	// Shards partitions the cache; each shard owns a cap/shards byte
 	// quota with its own lock.
@@ -258,15 +267,15 @@ func describeNode(node *yaml.Node) string {
 }
 
 // cacheFile mirrors the YAML `cache` section. The keys shipped by the
-// cache-core, retention, and freshness slices (03, 04, 05) are
-// strict-parsed with key-named errors; keys owned by later cache
-// slices land in the
-// inline map and are ignored until their slices type them, so operator
-// files written against the full planned schema keep loading as each
-// slice ships.
+// cache-core, retention, freshness, and fill-mode slices (03, 04, 05,
+// 06) are strict-parsed with key-named errors; keys owned by later
+// cache slices land in the inline map and are ignored until their
+// slices type them, so operator files written against the full
+// planned schema keep loading as each slice ships.
 type cacheFile struct {
 	MaxSize       scalar `yaml:"max_size"`
 	MaxEntrySize  scalar `yaml:"max_entry_size"`
+	SyncFillMax   scalar `yaml:"sync_fill_max"`
 	Shards        scalar `yaml:"shards"`
 	RevalidateTTL scalar `yaml:"revalidate_ttl"`
 
@@ -276,7 +285,7 @@ type cacheFile struct {
 	SketchWidthBits scalar `yaml:"sketch_width_bits"`
 	AdmissionWeight string `yaml:"admission_weight"`
 
-	// Later holds every unrecognized cache key (sync_fill_max, ...),
+	// Later holds every unrecognized cache key (sweeps, ...),
 	// raw and unused for now.
 	Later map[string]any `yaml:",inline"`
 }
@@ -369,12 +378,13 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, err
 	}
 
-	// cache: the hard cap, the admission cutoff, the shard count, the
-	// retention knobs (ADR-0001), and the freshness window. Defaults
-	// sit under the file; --cache-size wins over both.
+	// cache: the hard cap, the admission cutoff, the sync-fill cutoff,
+	// the shard count, the retention knobs (ADR-0001), and the freshness
+	// window. Defaults sit under the file; --cache-size wins over both.
 	cfg.Cache = Cache{
 		MaxSize:      DefaultCacheMaxSize,
 		MaxEntrySize: DefaultCacheMaxEntrySize,
+		SyncFillMax:  DefaultCacheSyncFillMax,
 		Shards:       DefaultCacheShards,
 
 		WindowRatio:     memorycache.DefaultWindowRatio,
@@ -396,6 +406,13 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, err
 		}
 		cfg.Cache.MaxEntrySize = n
+	}
+	if file.Cache.SyncFillMax != "" {
+		n, err := parseCacheSize("cache.sync_fill_max", string(file.Cache.SyncFillMax))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Cache.SyncFillMax = n
 	}
 	if file.Cache.Shards != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(string(file.Cache.Shards)))

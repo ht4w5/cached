@@ -135,8 +135,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	files := app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL)
+
 	srv := httpapi.New(
-		httpapi.NewHandler(app.NewFileServer(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.RevalidateTTL)),
+		httpapi.NewHandler(files),
 		httpapi.Options{
 			ListenAddr:     cfg.Server.Listen,
 			UnixSocketMode: cfg.Server.UnixSocketMode,
@@ -148,9 +150,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		},
 	)
 
+	// Drain background loaders after the HTTP server has drained: request
+	// goroutines are the only spawners, so the loader count only falls
+	// from here. The bounded deadline mirrors the HTTP drain window.
+	drainLoaders := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
+		defer cancel()
+		if err := files.Shutdown(ctx); err != nil {
+			log.Warn().Err(err).Msg("background loader drain deadline exceeded")
+		}
+	}
+
 	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: cfg.HTTP.ShutdownTimeout}); err != nil {
 		log.Error().Err(err).Msg("startup failed")
+		drainLoaders()
 		return 1
 	}
+	drainLoaders()
 	return 0
 }
