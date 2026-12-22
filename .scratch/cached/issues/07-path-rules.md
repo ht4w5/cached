@@ -9,7 +9,7 @@ entry-size cutoff but never the hard cap. (ADR-0003.)
 **Blocked by:** 04 (W-TinyLFU retention — `always` skips admission), 05 (freshness — `revalidate` aspect),
 06 (fill modes — `fill` aspect).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] All matchers work: `path_exact`, `path_prefix`, `path_suffix`, `path_regex` (user-anchored, compiled at startup), `path_glob`, `size_above`/`size_below` (entry size on hits, stat size on misses — no extra IO), `path_type: file|dir|any`
 - [ ] Conditions within one rule AND together; unset aspects inherit the global policy
