@@ -1,0 +1,3 @@
+# The golden files are byte-exact HTTP bodies with CRLF separators and no
+# trailing newline; line-ending conversion would corrupt them.
+*.json -text

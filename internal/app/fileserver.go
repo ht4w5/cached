@@ -17,8 +17,10 @@ import (
 	"github.com/ht4w5/cached/internal/domain"
 )
 
-// ErrNotFound reports a URL path that does not resolve to a servable
-// origin file: missing, a directory (autoindex is off in this slice), or
+// ErrNotFound reports a URL path that does not resolve to servable
+// content: a missing origin file, a directory the current autoindex
+// mode does not answer (off 404s them; html/json redirect the
+// slash-less form and list the slash form, index.go), or a name
 // rejected by origin confinement.
 var ErrNotFound = errors.New("not found")
 
@@ -45,6 +47,10 @@ type ServeFile struct {
 	// Decision is how the response was produced — the Cached-Status
 	// header value.
 	Decision domain.Decision
+	// RedirectTo, when non-empty, answers with a 301 to this location
+	// instead of content: the slash-less form of a directory request
+	// (ticket 08). The handler appends the request's query.
+	RedirectTo string
 	// Content serves the bytes: a read-only bytes.Reader over cached
 	// entry bytes (HIT/MISS) or the open origin file (BYPASS).
 	Content io.ReadSeeker
@@ -80,6 +86,11 @@ type FileServer struct {
 	// (ticket 07) overrides it per path.
 	revalidateTTL time.Duration
 
+	// indexMode is the autoindex mode (ticket 08): how directory
+	// requests are answered. Off keeps the pre-autoindex behavior —
+	// directories 404. The listing machinery lives in index.go.
+	indexMode domain.IndexMode
+
 	// Fill-mode machinery (coalesce.go): per-key singleflight for sync
 	// fills, spawn dedup and lifecycle bookkeeping for background
 	// loaders.
@@ -87,7 +98,9 @@ type FileServer struct {
 }
 
 // NewFileServer builds the use case over one origin, one cache, and
-// the compiled path rules (ticket 07, ADR-0003). maxEntrySize is the
+// the compiled path rules (ticket 07, ADR-0003). Listings are off in
+// this constructor — the pre-autoindex behavior; NewFileServerWithAutoIndex
+// (index.go, ticket 08) enables them. maxEntrySize is the
 // admission cutoff: origin files larger than it are streamed (BYPASS)
 // and never stored — unless a rule forces `cache: always`, which
 // overrides the cutoff (never the hard cap). syncFillMax is the
@@ -113,6 +126,7 @@ func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, sync
 		maxEntrySize:  maxEntrySize,
 		syncFillMax:   syncFillMax,
 		revalidateTTL: revalidateTTL,
+		indexMode:     domain.IndexOff,
 	}
 }
 
@@ -140,6 +154,17 @@ func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, sync
 // path is not servable.
 func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, error) {
 	name := strings.TrimPrefix(urlPath, "/")
+
+	// A trailing slash names a directory: the listing form (ticket 08).
+	// Off keeps the pre-autoindex 404; html/json resolve the generated
+	// listing through the same machinery as files (index.go). The
+	// slash-less form first gets its 301 below, in the file flow's stat.
+	if strings.HasSuffix(urlPath, "/") {
+		if s.indexMode == domain.IndexOff {
+			return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+		}
+		return s.dirListingRequest(strings.TrimSuffix(name, "/"), urlPath)
+	}
 
 	// A size-free `cache: never` rule wins before any cache or origin
 	// work: the decision needs no size, so the path streams without a
@@ -273,7 +298,13 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision) (Serve
 		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
 	}
 	if st.IsDir {
-		return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
+		// The slash-less form of a directory: off keeps the
+		// pre-autoindex 404; html/json send nginx's redirect to the
+		// slash form, where the listing lives (ticket 08).
+		if s.indexMode == domain.IndexOff {
+			return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
+		}
+		return ServeFile{RedirectTo: urlPath + "/"}, nil
 	}
 
 	aspects := s.rules.Match(urlPath, st.Size, domain.PathTypeFile)
@@ -314,6 +345,17 @@ func (s *FileServer) streamOrigin(name, urlPath string) (ServeFile, error) {
 	if err != nil {
 		f.Close()
 		return ServeFile{}, fmt.Errorf("stat origin %s: %w", urlPath, err)
+	}
+	if st.IsDir {
+		// A `cache: never` rule reached the origin without the file
+		// flow's mode-deciding stat, so the handle opened a directory.
+		// Answer it like the flow above would: the redirect in listing
+		// modes, the pre-autoindex 404 when off.
+		f.Close()
+		if s.indexMode == domain.IndexOff {
+			return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
+		}
+		return ServeFile{RedirectTo: urlPath + "/"}, nil
 	}
 	return s.stream(path.Base(name), f, st), nil
 }
