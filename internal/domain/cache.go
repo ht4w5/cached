@@ -71,6 +71,14 @@ type Stats struct {
 	RuleForcedAdmissions  int64
 	RuleForcedFills       int64
 	RuleAlwaysCapRefusals int64
+
+	// Sweep findings (ticket 10): shards the reconcile sweep found
+	// drifted, and entries the integrity sweep found corrupted and
+	// evicted. Both count every occurrence — a persistent drift trends
+	// in the metric instead of blipping — and both stay zero until a
+	// sweep actually finds something.
+	ReconcileDrifts   int64
+	IntegrityFailures int64
 }
 
 // Cache stores whole-file entries under string keys with a hard byte

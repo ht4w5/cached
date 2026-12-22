@@ -54,3 +54,53 @@ type ShardUsage struct {
 	Accounted int64
 	Reserved  int64
 }
+
+// DriftFinding is one shard the reconcile sweep found drifted (ticket
+// 10, GLOSSARY: Reconcile): the shard's accounting counter and the
+// bytes recomputed from the entries actually stored disagree. A
+// snapshot for the caller to log and count — the sweep detects, it
+// never rewrites the counter itself.
+type DriftFinding struct {
+	// Shard is the drifted shard's index, in Usage order.
+	Shard int
+	// Counted is what the shard's accounted-bytes counter claims.
+	Counted int64
+	// Actual is the accounted bytes recomputed from the entries
+	// actually stored under the shard's lock.
+	Actual int64
+}
+
+// IntegrityFinding is one entry the integrity sweep found corrupted
+// (ticket 10): its stored bytes no longer match the checksum computed
+// at admission, so the sweep evicted it. The finding is a snapshot for
+// the caller to log and count — the entry itself is already gone.
+type IntegrityFinding struct {
+	// Key is the evicted entry's cache key: the root-relative origin
+	// name.
+	Key string
+	// Size is the entry's admission size.
+	Size int64
+}
+
+// Auditor is the cache's self-audit seam (ticket 10): the two sweeps
+// the runtime schedules on their own cadences — the accounting drift
+// sweep, and the opt-in checksum verification sweep. Both hold each
+// shard's lock only briefly, so serving never stalls behind a sweep;
+// both increment the cache's own Stats counters (ReconcileDrifts,
+// IntegrityFailures) for the metrics slice to surface. memorycache's
+// Cache implements it; the composition root drives it.
+type Auditor interface {
+	// Reconcile recomputes each shard's accounted bytes from the
+	// entries actually stored, one brief lock hold per shard, and
+	// reports every shard whose accounting counter disagrees with the
+	// recomputation. It never mutates: detection is the sweep's whole
+	// job — silently correcting the counter would hide the bug it
+	// exists to expose.
+	Reconcile() []DriftFinding
+
+	// VerifyIntegrity re-checks each stored entry's bytes against the
+	// CRC32C checksum computed at admission, hashing outside the shard
+	// locks, and evicts every corrupted entry before reporting it. A
+	// cache built without integrity mode reports nothing.
+	VerifyIntegrity() []IntegrityFinding
+}

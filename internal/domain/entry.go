@@ -28,6 +28,14 @@ type Entry struct {
 	ModTime time.Time
 	// ETag is the strong validator computed at admission.
 	ETag string
+	// Checksum is the CRC32C (Castagnoli) of Bytes, computed at
+	// admission when integrity mode is on (ticket 10's cache.
+	// integrity_check); zero otherwise. The field is always present —
+	// a uint32 per entry is negligible next to the value bytes it
+	// guards, and Entry is already a pointer-bearing struct, so the
+	// garbage collector's scan set does not change. Immutable after
+	// admission like the content fields.
+	Checksum uint32
 
 	// validatedAt is the last time the entry's bytes were confirmed
 	// against the origin: at admission (the bytes were just read) and
