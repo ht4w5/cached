@@ -8,7 +8,7 @@ schema.
 
 **Blocked by:** 01 (walking skeleton).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] YAML drives listen address, root, Unix socket mode, and the HTTP knobs (h2c toggle, read/idle timeouts, write timeout 0 = unlimited, max header bytes, shutdown drain deadline)
 - [ ] Size and duration strings parse with binary units and Go durations; malformed values fail startup with a clear message naming the key
