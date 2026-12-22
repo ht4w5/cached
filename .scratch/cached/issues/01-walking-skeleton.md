@@ -10,11 +10,18 @@ drive everything in this slice (YAML arrives in 02).
 
 **Status:** claimed
 
-- [ ] `cached -r <repo> -l 127.0.0.1:8080` serves files: plain GET, `Range: bytes=0-99`, `If-Modified-Since` → 304, and HEAD all behave correctly; responses carry `Last-Modified`, `ETag` (size-mtime), `Accept-Ranges`
-- [ ] h2c (prior knowledge) and HTTP/1.1 are both answered on the same listener, using native `net/http` protocol selection (the deprecated `golang.org/x/net/http2/h2c` wrapper is not used)
-- [ ] Unix listen (`unix:/run/cached/cached.sock`) works: a stale socket file is unlinked before bind, and the configured socket mode (default 0660) is applied after listen
-- [ ] `..` traversal, absolute-path, and symlink-escape requests get 404 — origin confinement by construction (`os.Root`)
-- [ ] SIGTERM/SIGINT: stop accepting, drain active downloads within a bounded deadline, exit 0 (no hang on slow transfers)
-- [ ] zerolog JSON logging honors `--log-level` / `--log-format` (console option)
-- [ ] `-v/--version` prints the version; unknown flags fail startup
-- [ ] Directory requests 404 in this slice (autoindex arrives in 08)
+- [x] `cached -r <repo> -l 127.0.0.1:8080` serves files: plain GET, `Range: bytes=0-99`, `If-Modified-Since` → 304, and HEAD all behave correctly; responses carry `Last-Modified`, `ETag` (size-mtime), `Accept-Ranges`
+- [x] h2c (prior knowledge) and HTTP/1.1 are both answered on the same listener, using native `net/http` protocol selection (the deprecated `golang.org/x/net/http2/h2c` wrapper is not used)
+- [x] Unix listen (`unix:/run/cached/cached.sock`) works: a stale socket file is unlinked before bind, and the configured socket mode (default 0660) is applied after listen
+- [x] `..` traversal, absolute-path, and symlink-escape requests get 404 — origin confinement by construction (`os.Root`)
+- [x] SIGTERM/SIGINT: stop accepting, drain active downloads within a bounded deadline, exit 0 (no hang on slow transfers)
+- [x] zerolog JSON logging honors `--log-level` / `--log-format` (console option)
+- [x] `-v/--version` prints the version; unknown flags fail startup
+- [x] Directory requests 404 in this slice (autoindex arrives in 08)
+
+## Comments
+
+- 2026-12-22 (ticket 01 implementation): walking skeleton complete on branch `ticket/01-walking-skeleton`. Package layout per PLAN: `cmd/cached` (pflag + signals + composition), `internal/domain` (`FileSource`/`File`/`FileStat`), `internal/app` (`FileServer` use case + `Run` lifecycle over a `Server` port), `internal/infra/{fsorigin,httpapi,logging}`.
+- Deviation from PLAN worth knowing: the composition root lives in `cmd/cached.run(...)` rather than `internal/app`, because `httpapi` imports `app.FileServer` (adapter → use case, the PLAN's stated direction) while `app.Run` needs no import of `httpapi` — the lifecycle drives any listener satisfying the small `Server` port. Merging the composition into `app` would create an import cycle.
+- `os.Root` confinement detail: `sub/../file.bin` (dot-dot that re-enters the root) resolves and serves, matching nginx's normalize-then-serve; only actual escapes (absolute names, `..` above root, symlink out) are rejected with 404. Escape errors carry an unexported stdlib sentinel, so `fsorigin` captures the singleton once by probing and classifies it as `fs.ErrNotExist`.
+- h2c server bits must include both `HTTP1` and `UnencryptedHTTP2` (`SetUnencryptedHTTP2(true)` alone stops answering HTTP/1.1); the prior-knowledge client is the inverse (UnencryptedHTTP2 without HTTP1). Verified against the Go 1.27.4 source and a live curl `--http2-prior-knowledge` smoke test.
