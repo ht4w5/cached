@@ -49,6 +49,10 @@ const (
 	DefaultCacheMaxSize = 1 << 30
 	// DefaultCacheMaxEntrySize is the admission-cutoff default.
 	DefaultCacheMaxEntrySize = 1 << 30
+	// DefaultCacheSyncFillMax is the sync-fill cutoff default: misses at
+	// or below it fill synchronously; larger ones stream immediately
+	// (BYPASS) while one background loader fills the entry.
+	DefaultCacheSyncFillMax = 4 << 20
 	// DefaultCacheShards partitions the cache; per-shard quota = cap/shards.
 	DefaultCacheShards = 32
 )
@@ -127,6 +131,11 @@ type Cache struct {
 	// MaxEntrySize is the admission cutoff: origin files larger than
 	// this are never cached (they stream, BYPASS).
 	MaxEntrySize int64
+
+	// SyncFillMax is the sync-fill cutoff: misses at or below it fill
+	// synchronously (the request waits, then serves from RAM); larger
+	// misses stream immediately while a background loader fills.
+	SyncFillMax int64
 
 	// Shards partitions the cache; each shard owns a cap/shards byte
 	// quota with its own lock.
@@ -234,6 +243,7 @@ func describeNode(node *yaml.Node) string {
 type cacheFile struct {
 	MaxSize      scalar `yaml:"max_size"`
 	MaxEntrySize scalar `yaml:"max_entry_size"`
+	SyncFillMax  scalar `yaml:"sync_fill_max"`
 	Shards       scalar `yaml:"shards"`
 
 	// Later holds every unrecognized cache key (admission_weight,
@@ -334,6 +344,7 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	cfg.Cache = Cache{
 		MaxSize:      DefaultCacheMaxSize,
 		MaxEntrySize: DefaultCacheMaxEntrySize,
+		SyncFillMax:  DefaultCacheSyncFillMax,
 		Shards:       DefaultCacheShards,
 	}
 	if file.Cache.MaxSize != "" {
@@ -349,6 +360,13 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, err
 		}
 		cfg.Cache.MaxEntrySize = n
+	}
+	if file.Cache.SyncFillMax != "" {
+		n, err := parseCacheSize("cache.sync_fill_max", string(file.Cache.SyncFillMax))
+		if err != nil {
+			return nil, err
+		}
+		cfg.Cache.SyncFillMax = n
 	}
 	if file.Cache.Shards != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(string(file.Cache.Shards)))

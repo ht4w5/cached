@@ -53,6 +53,7 @@ func wantDefaults() Config {
 		Cache: Cache{
 			MaxSize:      1 << 30,
 			MaxEntrySize: 1 << 30,
+			SyncFillMax:  4 << 20,
 			Shards:       32,
 		},
 	}
@@ -456,8 +457,44 @@ func TestLoadCacheDefaults(t *testing.T) {
 	if cfg.Cache.MaxEntrySize != 1<<30 {
 		t.Errorf("cache max entry size = %d, want the 1GiB default", cfg.Cache.MaxEntrySize)
 	}
+	if cfg.Cache.SyncFillMax != 4<<20 {
+		t.Errorf("cache sync fill max = %d, want the 4MiB default", cfg.Cache.SyncFillMax)
+	}
 	if cfg.Cache.Shards != 32 {
 		t.Errorf("cache shards = %d, want 32", cfg.Cache.Shards)
+	}
+}
+
+func TestLoadCacheSyncFillMax(t *testing.T) {
+	// Ticket 06 owns the sync-fill cutoff: misses at or below it fill
+	// synchronously; larger misses stream immediately while one
+	// background loader fills the entry.
+	path := writeConfig(t, "cache:\n  sync_fill_max: 64KiB\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.SyncFillMax != 64<<10 {
+		t.Errorf("cache sync fill max = %d, want the file's 64KiB", cfg.Cache.SyncFillMax)
+	}
+
+	// Zero and negative values would silently push every miss into
+	// the async path; fail fast like the other cache sizes do.
+	for _, tt := range []struct {
+		body string
+		want string
+	}{
+		{"cache:\n  sync_fill_max: 0\n", `cache.sync_fill_max: must be positive (got "0")`},
+		{"cache:\n  sync_fill_max: bogus\n", `cache.sync_fill_max: invalid size "bogus"`},
+	} {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("Load(%q) succeeded, want error", tt.body)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("Load(%q) error = %q, want containing %q", tt.body, err, tt.want)
+		}
 	}
 }
 
