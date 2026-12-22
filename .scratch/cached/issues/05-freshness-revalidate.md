@@ -7,7 +7,7 @@ revalidation TTL batches the stats for very high QPS at the cost of bounded stal
 
 **Blocked by:** 03 (cache core).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] Modifying a cached file (size or mtime) → next GET responds `Cached-Status: STALE` with the new bytes; the GET after that is `HIT`
 - [x] Unchanged files revalidate via stat only — no origin read, bytes served from RAM
@@ -65,3 +65,7 @@ with the per-key plug-in point (`FileServer.revalidateWindow`) ready for ticket 
 `Stats.Stales` accumulating for ticket 09's metrics. Entries are never mutated after admission: a changed
 origin means evict + a NEW entry, with the old entry's bytes released (asserted via accounting at the
 HTTP seam). gofmt clean, `go vet` clean, `go test -race ./...` green.
+
+## Answer
+
+Freshness merged to `spec/cached` in merge commit `c2288c7` ("merge: ticket 05 — freshness revalidate + STALE"). All checklist items done TDD-first at the HTTP seam; gates green at the merge. Key facts: hit path revalidates via Stat (size+mtime) with TTL-window skip routed through `FileServer.revalidateWindow(key)` (ticket 07's per-rule override plugs in there); invalidations don't count as pressure evictions; within-window HITs are legitimate bounded staleness — semantic decisions in `## Comments` above.

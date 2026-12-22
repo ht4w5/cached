@@ -8,7 +8,7 @@ weightable (requests / bytes / hybrid) so hot multi-GiB ISOs rank above their re
 
 **Blocked by:** 03 (cache core).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] Count-min sketch (4 rows, 4-bit counters, configurable width) with periodic halving so old popularity ages out
 - [x] Window LRU (≈1% of capacity) receives all new entries and absorbs bursts
@@ -73,3 +73,7 @@ admits a hot 128KiB entry at three served requests where request-count ranking r
 popularity decays until a fresh candidate displaces it. All observable at the `domain.Cache` seam, per
 the spec's testing decisions; config keys land typed with key-named errors and the constructor-shared
 defaults; gofmt/vet clean, `go test -race ./...` green (fuzz at `-count=5`).
+
+## Answer
+
+W-TinyLFU retention merged to `spec/cached` in merge commit `bfe074a` ("merge: ticket 04 — W-TinyLFU retention policy"). All checklist items done TDD-first at the `domain.Cache` seam; gates green at the merge. Key facts: `lru.go` deleted, `sketch.go`/`wtinylfu.go` landed at the `Policy` seam (ticket 03's fuzz suite still green); sketch width is cache-wide (each shard gets width − ceil(log2(shards)) cells); two ticket-03 tests reworked to frequency-admission semantics — details in `## Comments` above.

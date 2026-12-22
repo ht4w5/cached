@@ -8,7 +8,7 @@ the client already got its streamed copy, so nothing breaks.
 
 **Blocked by:** 03 (cache core).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] Small misses (≤ `cache.sync_fill_max`, default 4MiB) fill synchronously: the request waits milliseconds and is then served from RAM (`MISS`)
 - [x] Large misses stream immediately (`BYPASS`) with first-byte latency ≈ file open, not full read; a background loader fills the entry; a subsequent GET is `HIT`
@@ -72,3 +72,7 @@ reserve-before-read protocol, so a subsequent GET is `HIT`. Client cancellation 
 (separate handles), a refused reservation silently drops it (ADR-0002) with serving untouched, fill
 counters by mode accumulate in `domain.Stats` for 09, and graceful shutdown refuses new loaders and
 drains in-flight ones after the HTTP drain. `gofmt`, `go vet`, and `go test -race ./...` green.
+
+## Answer
+
+Fill modes + coalescing merged to `spec/cached` in merge commit `6517537` ("merge: ticket 06 — fill modes + coalescing"). All checklist items done TDD-first at the HTTP seam; gates green at the merge after three-way reconciliation with tickets 04+05. Key facts: sync path is singleflight result-sharing (one origin read for N waiters); async path dedupes only the loader spawn (`DoChan`, nobody waits, cancellation-independent); `domain.FillMode` + `Stats.SyncFills/AsyncFills` reused by ticket 07's `fill:` aspect; loaders drain on every exit path. Post-merge semantic note: a STALE refill above `sync_fill_max` answers BYPASS (GLOSSARY BYPASS lists "async fill in flight") — ticket 07 owns making this deliberate and tested.
