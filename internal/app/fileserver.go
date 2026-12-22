@@ -70,12 +70,14 @@ func (f *ServeFile) Close() error {
 type FileServer struct {
 	src          domain.FileSource
 	cache        domain.Cache
+	rules        domain.RuleSet
 	maxEntrySize int64
 	syncFillMax  int64
 
 	// revalidateTTL is the global revalidation window (ticket 05):
 	// zero revalidates every hit; a positive window batches the
-	// per-hit origin stats.
+	// per-hit origin stats. A matched rule's `revalidate` aspect
+	// (ticket 07) overrides it per path.
 	revalidateTTL time.Duration
 
 	// Fill-mode machinery (coalesce.go): per-key singleflight for sync
@@ -84,21 +86,30 @@ type FileServer struct {
 	fills coalescer
 }
 
-// NewFileServer builds the use case over one origin and one cache.
-// maxEntrySize is the admission cutoff: origin files larger than it
-// are streamed (BYPASS) and never stored. syncFillMax is the sync-fill
-// cutoff: misses at or below it fill synchronously while the request
-// waits; larger misses stream immediately as one background loader
-// fills (GLOSSARY: Fill, Loader). revalidateTTL is the global
+// NewFileServer builds the use case over one origin, one cache, and
+// the compiled path rules (ticket 07, ADR-0003). maxEntrySize is the
+// admission cutoff: origin files larger than it are streamed (BYPASS)
+// and never stored — unless a rule forces `cache: always`, which
+// overrides the cutoff (never the hard cap). syncFillMax is the
+// sync-fill cutoff: misses at or below it fill synchronously while the
+// request waits; larger misses stream immediately as one background
+// loader fills (GLOSSARY: Fill, Loader) — a rule's `fill:` aspect
+// forces the mode regardless of size. revalidateTTL is the global
 // revalidation window: zero revalidates every hit with a cheap origin
-// stat; a positive window batches the stats (ticket 05).
-func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration) *FileServer {
+// stat; a positive window batches the stats (ticket 05); a rule's
+// `revalidate:` aspect overrides it per path. A nil RuleSet means no
+// rules: the global policy everywhere.
+func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration, rules domain.RuleSet) *FileServer {
 	if syncFillMax < 0 {
 		syncFillMax = 0 // every miss async; config validation keeps this unreachable
+	}
+	if rules == nil {
+		rules = domain.NoRules
 	}
 	return &FileServer{
 		src:           src,
 		cache:         cache,
+		rules:         rules,
 		maxEntrySize:  maxEntrySize,
 		syncFillMax:   syncFillMax,
 		revalidateTTL: revalidateTTL,
@@ -106,58 +117,99 @@ func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, sync
 }
 
 // ServePath resolves the request URL path (which always begins with
-// "/"). The lookup happens first, and a hit is guarded by
-// revalidation (GLOSSARY: Revalidate): a cheap stat of the origin
-// compares size and mtime — a match serves from RAM without an origin
-// read (HIT); a mismatch means the repo mutated the file in place, so
-// the immutable entry is invalidated, the path refilled through the
-// normal fill pipeline, and the request answered with the fresh bytes
-// (STALE — a STALE response never serves old content). A miss stats
-// the origin file without opening a handle — over the admission cutoff
-// it streams (BYPASS, never stored); at or below the sync-fill cutoff
-// the cache fills it under the reserve-before-read protocol and the
-// response serves from RAM (MISS); above the sync cutoff it streams
-// immediately (BYPASS) while one background loader fills the entry.
-// A fill that was not stored (hard cap, grown mid-read) or failed
-// falls back to streaming, so the client always gets origin bytes.
-// The returned error matches ErrNotFound when the path is not
-// servable.
+// "/"). A `cache: never` rule that is decidable before any origin work
+// (ADR-0003: its match carries no size bounds) streams immediately —
+// no lookup, no stat, no store, no fill task (BYPASS). Otherwise the
+// lookup happens first, and a hit is guarded by revalidation (GLOSSARY:
+// Revalidate) under the matched rule's `revalidate:` window: a cheap
+// stat of the origin compares size and mtime — a match serves from RAM
+// without an origin read (HIT); a mismatch means the repo mutated the
+// file in place, so the immutable entry is invalidated, the path
+// refilled through the normal fill pipeline, and the request answered
+// with the fresh bytes — STALE when the refill served from RAM, BYPASS
+// when it streamed (an async fill in flight; GLOSSARY: BYPASS). A miss
+// stats the origin file without opening a handle — the matched rule
+// then decides: `cache: never` streams; over the admission cutoff it
+// streams (BYPASS, never stored) unless `cache: always` forced it;
+// at or below the sync-fill cutoff the cache fills it under the
+// reserve-before-read protocol and the response serves from RAM (MISS);
+// above it it streams immediately (BYPASS) while one background loader
+// fills the entry. A fill that was not stored (hard cap, grown
+// mid-read) or failed falls back to streaming, so the client always
+// gets origin bytes. The returned error matches ErrNotFound when the
+// path is not servable.
 func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, error) {
 	name := strings.TrimPrefix(urlPath, "/")
+
+	// A size-free `cache: never` rule wins before any cache or origin
+	// work: the decision needs no size, so the path streams without a
+	// lookup, without a stat, and without a fill task.
+	if s.rules.Never(urlPath, domain.PathTypeFile) {
+		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
+		return s.streamOrigin(name, urlPath)
+	}
+
 	if entry, ok := s.cache.Lookup(name); ok {
-		fresh, err := s.revalidate(name, entry)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				// The origin lost the file: the entry no longer describes
-				// anything servable. Invalidate it and report the path like
-				// a miss would — the origin is the truth.
-				s.cache.Evict(name)
-				return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
-			}
-			return ServeFile{}, fmt.Errorf("revalidate %s: %w", urlPath, err)
-		}
-		if fresh {
-			return fromEntry(entry, domain.DecisionHit), nil
-		}
-		// The origin changed under the entry: entries are immutable
-		// after admission, so invalidate the old one and refill a NEW
-		// entry, answering with fresh bytes as STALE.
-		s.cache.Evict(name)
-		return s.fill(name, urlPath, domain.DecisionStale)
+		return s.serveEntry(name, urlPath, entry)
 	}
 	return s.fill(name, urlPath, domain.DecisionMiss)
+}
+
+// serveEntry answers one request that found name cached, under the
+// aspects its rule resolves (the entry size is in hand, so size-bound
+// rules decide without extra IO).
+func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (ServeFile, error) {
+	aspects := s.rules.Match(urlPath, entry.Size, domain.PathTypeFile)
+	if aspects.Cache == domain.CacheNever {
+		// Unreachable while config is restart-only — a never path
+		// never stores, and a restart clears the cache — but it keeps
+		// `cache: never` total: the stale entry is invalidated and the
+		// path streams like every never decision.
+		s.cache.Evict(name)
+		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
+		return s.streamOrigin(name, urlPath)
+	}
+	fresh, err := s.revalidate(name, entry, aspects)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// The origin lost the file: the entry no longer describes
+			// anything servable. Invalidate it and report the path like
+			// a miss would — the origin is the truth.
+			s.cache.Evict(name)
+			return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+		}
+		return ServeFile{}, fmt.Errorf("revalidate %s: %w", urlPath, err)
+	}
+	if fresh {
+		return fromEntry(entry, domain.DecisionHit), nil
+	}
+	// The origin changed under the entry: entries are immutable
+	// after admission, so invalidate the old one and refill a NEW
+	// entry, answering with fresh bytes as STALE (a RAM refill) or
+	// BYPASS (a streamed async refill).
+	s.cache.Evict(name)
+	return s.fill(name, urlPath, domain.DecisionStale)
 }
 
 // revalidate guards one hit against in-place origin changes: a cheap
 // stat of the origin (page-cached, ~µs) compares size and mtime against
 // the entry. A match re-arms the entry's validation timestamp and
 // reports fresh; a mismatch reports stale, and the caller evicts and
-// refills. Revalidation never opens the origin file. Within the
-// revalidation window the entry's last validation is trusted and the
-// stat is skipped — bounded staleness in exchange for fewer stats on
-// very hot paths.
-func (s *FileServer) revalidate(name string, entry *domain.Entry) (bool, error) {
-	if ttl := s.revalidateWindow(name); ttl > 0 && time.Since(entry.ValidatedAt()) < ttl {
+// refills. Revalidation never opens the origin file. The window is the
+// matched rule's `revalidate:` aspect when set — `never` skips all
+// freshness work and assumes fresh — and the global
+// cache.revalidate_ttl otherwise; within the window the entry's last
+// validation is trusted and the stat is skipped — bounded staleness in
+// exchange for fewer stats on very hot paths.
+func (s *FileServer) revalidate(name string, entry *domain.Entry, aspects domain.Aspects) (bool, error) {
+	if aspects.Revalidate.Never {
+		return true, nil // `revalidate: never`: assume fresh, no stat at all
+	}
+	ttl := s.revalidateTTL
+	if aspects.Revalidate.Set {
+		ttl = aspects.Revalidate.Window
+	}
+	if ttl > 0 && time.Since(entry.ValidatedAt()) < ttl {
 		return true, nil // within the window: the last validation is trusted
 	}
 	st, err := s.src.Stat(name)
@@ -171,26 +223,50 @@ func (s *FileServer) revalidate(name string, entry *domain.Entry) (bool, error) 
 	return true, nil
 }
 
-// revalidateWindow returns how long one entry's last validation stays
-// trusted before the next hit must stat the origin again: zero (the
-// default) revalidates every hit. The per-rule `revalidate` aspect
-// (ticket 07) plugs in here — a rules-aware resolver will return the
-// matched rule's window for this key instead of the global value.
-func (s *FileServer) revalidateWindow(key string) time.Duration {
-	return s.revalidateTTL
+// fillPlan is one miss's resolved course after the stat and the rule
+// match: which fill mode runs, whether a `fill:` aspect forced it
+// against the size-based default, and whether a `cache: always` rule
+// forces admission past the retention test and the entry-size cutoff.
+type fillPlan struct {
+	mode        domain.FillMode
+	modeForced  bool
+	admitForced bool
+}
+
+// planFill resolves the fill mode from the matched aspects: a `fill:`
+// aspect forces it regardless of size; otherwise the size decides
+// (≤ sync_fill_max → sync, larger → async). modeForced counts only
+// real overrides — the aspect set a mode the size default would not
+// have chosen.
+func (s *FileServer) planFill(aspects domain.Aspects, size int64) fillPlan {
+	deflt := domain.FillAsync
+	if size <= s.syncFillMax {
+		deflt = domain.FillSync
+	}
+	plan := fillPlan{admitForced: aspects.Cache == domain.CacheAlways}
+	switch aspects.Fill {
+	case domain.FillSync, domain.FillAsync:
+		plan.mode = aspects.Fill
+		plan.modeForced = plan.mode != deflt
+	default:
+		plan.mode = deflt
+	}
+	return plan
 }
 
 // fill resolves name from the origin, stat-first — no handle is held
-// while deciding: over the admission cutoff it streams (BYPASS, never
-// stored); otherwise the fill mode follows the sync-fill cutoff — at
-// or below it the cache fills synchronously under the
-// reserve-before-read protocol and the response serves from RAM with
-// the caller's decision (MISS for a cold path, STALE after a
-// revalidation mismatch); above it the request streams immediately
-// (BYPASS, an async fill in flight) while one background loader fills
-// the entry (GLOSSARY: Fill, Loader). A sync fill that was not stored
-// or failed falls back to streaming, so the client always gets origin
-// bytes.
+// while deciding. The matched rule (with the stat size in hand for its
+// size bounds) picks the course: `cache: never` streams; the admission
+// cutoff streams unless `cache: always` forced it (the hard cap still
+// binds inside the fill and is never overridable); the fill mode
+// follows the `fill:` aspect or the sync-fill cutoff — at or below it
+// the cache fills synchronously under the reserve-before-read protocol
+// and the response serves from RAM with the caller's decision (MISS for
+// a cold path, STALE after a revalidation mismatch); above it the
+// request streams immediately (BYPASS, an async fill in flight) while
+// one background loader fills the entry (GLOSSARY: Fill, Loader). A
+// sync fill that was not stored or failed falls back to streaming, so
+// the client always gets origin bytes.
 func (s *FileServer) fill(name, urlPath string, decision domain.Decision) (ServeFile, error) {
 	st, err := s.src.Stat(name)
 	if err != nil {
@@ -200,17 +276,29 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision) (Serve
 		return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
 	}
 
-	// Over the admission cutoff: stream, never store. Below it, the
-	// fill mode follows the sync-fill cutoff: small misses fill while
-	// the request waits; large ones stream immediately while one
-	// background loader fills (GLOSSARY: Fill, Loader).
-	if st.Size > s.maxEntrySize {
+	aspects := s.rules.Match(urlPath, st.Size, domain.PathTypeFile)
+
+	// `cache: never` with the size in hand (a size-bound rule): stream,
+	// never store — the same pure BYPASS as the pre-stat fast path.
+	if aspects.Cache == domain.CacheNever {
+		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
 		return s.streamOrigin(name, urlPath)
 	}
-	if st.Size <= s.syncFillMax {
-		return s.fillSync(name, urlPath, decision)
+
+	// The admission cutoff; a `cache: always` rule overrides it. The
+	// hard cap is NOT overridden here or anywhere: it binds inside the
+	// fill (reserve-before-read, ADR-0002).
+	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
+		return s.streamOrigin(name, urlPath)
 	}
-	return s.fillAsync(name, urlPath)
+
+	plan := s.planFill(aspects, st.Size)
+	switch plan.mode {
+	case domain.FillSync:
+		return s.fillSync(name, urlPath, decision, plan)
+	default:
+		return s.fillAsync(name, urlPath, plan)
+	}
 }
 
 // streamOrigin streams the origin file (BYPASS, the ticket-01 origin

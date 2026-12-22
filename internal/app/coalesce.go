@@ -81,7 +81,7 @@ func (c *coalescer) stop() {
 // mid-read, a failed origin read) falls back to streaming each caller
 // its own origin copy (BYPASS): waiters never share a streaming
 // handle, because a handle belongs to exactly one response.
-func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision) (ServeFile, error) {
+func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision, plan fillPlan) (ServeFile, error) {
 	v, err, _ := s.fills.sync.Do(name, func() (any, error) {
 		// Another request may have filled the key between this
 		// caller's lookup miss and the singleflight window.
@@ -92,9 +92,12 @@ func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision) (S
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
 		}
-		entry, stored, ferr := s.cache.Fill(name, f)
+		entry, stored, ferr := s.fillEntry(name, f, plan)
 		f.Close() // Fill never closes the caller's handle (ticket 03); this fill owns it
 		s.cache.RecordFill(domain.FillSync)
+		if plan.modeForced {
+			s.cache.RecordRuleDecision(domain.RuleForcedFill)
+		}
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -118,8 +121,8 @@ func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision) (S
 // one background loader per key fills the entry; a subsequent request
 // hits RAM. A refused reservation silently drops the fill — the client
 // already got its streamed copy (ADR-0002).
-func (s *FileServer) fillAsync(name, urlPath string) (ServeFile, error) {
-	s.spawnLoader(name)
+func (s *FileServer) fillAsync(name, urlPath string, plan fillPlan) (ServeFile, error) {
+	s.spawnLoader(name, plan)
 	return s.streamOrigin(name, urlPath)
 }
 
@@ -129,27 +132,53 @@ func (s *FileServer) fillAsync(name, urlPath string) (ServeFile, error) {
 // dropped on purpose — its buffered send never blocks, and a streaming
 // client never waits for a background fill (PLAN, coalescing
 // semantics: singleflight dedupes only the spawn).
-func (s *FileServer) spawnLoader(name string) {
+func (s *FileServer) spawnLoader(name string, plan fillPlan) {
 	_ = s.fills.async.DoChan(name, func() (any, error) {
 		if !s.fills.loaderEnter() {
 			return nil, nil // shutting down: no new loads
 		}
 		defer s.fills.loaderLeave()
-		s.load(name)
+		s.load(name, plan)
 		return nil, nil
 	})
 }
 
-// load is one background fill: the same reserve-before-read Fill as
-// the sync path, run detached from any request.
-func (s *FileServer) load(name string) {
+// load is one background fill: the same reserve-before-read pipeline
+// as the sync path, run detached from any request.
+func (s *FileServer) load(name string, plan fillPlan) {
 	f, err := s.src.Open(name)
 	if err != nil {
 		return // the origin vanished; the next miss may retry
 	}
-	_, _, _ = s.cache.Fill(name, f) // stored, or silently dropped (reservation refused)
+	_, _, _ = s.fillEntry(name, f, plan) // stored, or silently dropped (reservation refused)
 	f.Close()
 	s.cache.RecordFill(domain.FillAsync)
+	if plan.modeForced {
+		s.cache.RecordRuleDecision(domain.RuleForcedFill)
+	}
+}
+
+// fillEntry executes one fill of name from its open handle through
+// the cache's reserve-before-read pipeline, honoring the plan: a
+// `cache: always` fill routes through forced admission, which waives
+// the retention admission test — and if the hard cap refuses it
+// (ErrCapRefused, never overridable), counts the warn and reports the
+// fill as not stored so the caller falls back to streaming.
+func (s *FileServer) fillEntry(name string, f domain.File, plan fillPlan) (*domain.Entry, bool, error) {
+	if !plan.admitForced {
+		return s.cache.Fill(name, f)
+	}
+	entry, stored, err := s.cache.FillAlways(name, f)
+	switch {
+	case errors.Is(err, domain.ErrCapRefused):
+		s.cache.RecordRuleDecision(domain.RuleAlwaysCapRefusal)
+		return nil, false, nil // the cap is never overridable: stream (BYPASS)
+	case err != nil:
+		return nil, false, err
+	case stored:
+		s.cache.RecordRuleDecision(domain.RuleForcedAdmission)
+	}
+	return entry, stored, nil
 }
 
 // Shutdown stops the fill machinery: new background loaders are refused

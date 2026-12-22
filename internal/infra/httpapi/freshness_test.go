@@ -41,7 +41,7 @@ func newFreshnessServer(t *testing.T, revalidateTTL time.Duration) (*httptest.Se
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	files := app.NewFileServer(src, cache, 1<<30, 1<<30, revalidateTTL)
+	files := app.NewFileServer(src, cache, 1<<30, 1<<30, revalidateTTL, nil)
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { drainLoaders(files) })
