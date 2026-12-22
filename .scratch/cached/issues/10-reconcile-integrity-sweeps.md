@@ -8,7 +8,7 @@ stalls.
 
 **Blocked by:** 09 (admin API + metrics — drift/integrity metrics surface there).
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] Reconcile sweep (`cache.reconcile_interval`, default 1m): walks shards, recomputes actual accounted bytes, compares to atomic counters; drift → zerolog error + `cached_accounting_drift` metric
 - [ ] Opt-in integrity mode (`cache.integrity_check`, default false): CRC32C computed at admission, verified on its own cadence (`cache.integrity_interval`, default 10m — deliberately slower than reconcile; hashing the whole cache every minute would burn CPU)
