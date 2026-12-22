@@ -16,8 +16,12 @@ type lru struct {
 	elems map[*domain.Entry]*list.Element
 }
 
-// compile-time interface check.
-var _ domain.Policy = (*lru)(nil)
+// compile-time interface checks.
+var (
+	_ domain.AdmissionPolicy = (*lru)(nil)
+	_ domain.Evictor         = (*lru)(nil)
+	_ domain.Policy          = (*lru)(nil)
+)
 
 func newLRU() *lru {
 	return &lru{

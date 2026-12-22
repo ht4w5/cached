@@ -94,9 +94,9 @@ func (f *fakeFile) Close() error {
 }
 
 // newCache builds one cache over deterministic options.
-func newCache(t *testing.T, cap, shards int64) *memorycache.Cache {
+func newCache(t *testing.T, capBytes, shards int64) *memorycache.Cache {
 	t.Helper()
-	c, err := memorycache.New(memorycache.Options{Cap: cap, Shards: int(shards)})
+	c, err := memorycache.New(memorycache.Options{Cap: capBytes, Shards: int(shards)})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
@@ -107,13 +107,19 @@ func TestFillStoresEntryServedFromLookup(t *testing.T) {
 	const key = "dists/Release"
 	content := "mirror bytes, whole-file cached"
 	cache := newCache(t, 1<<20, 32)
+	origin := newFakeFile(content)
 
-	entry, stored, err := cache.Fill(key, newFakeFile(content))
+	entry, stored, err := cache.Fill(key, origin)
 	if err != nil {
 		t.Fatalf("Fill: %v", err)
 	}
 	if !stored {
 		t.Fatal("Fill: stored = false, want true")
+	}
+	// Fill must not close the caller's handle: on a fill that could not
+	// store, the caller streams the same file.
+	if got := origin.closed.Load(); got != 0 {
+		t.Errorf("Fill closed the caller's file handle (%d closes), want it left open", got)
 	}
 	if !bytes.Equal(entry.Bytes, []byte(content)) {
 		t.Errorf("entry bytes = %q, want the origin content", entry.Bytes)
@@ -160,7 +166,7 @@ func TestEntryValueStaysPlainByteSlice(t *testing.T) {
 	// data (PLAN, "Memory model & hard cap"). A struct-with-pointers
 	// wrapper would silently inflate GC work at a 40GiB cache.
 	cache := newCache(t, 1<<20, 32)
-	entry, stored, err := cache.Fill("pool/main/a/app.deb", newFakeFile("package bytes"))
+	entry, stored, err := cacheFill(t, cache, "pool/main/a/app.deb", 40)
 	if err != nil || !stored {
 		t.Fatalf("Fill: stored=%t err=%v", stored, err)
 	}
