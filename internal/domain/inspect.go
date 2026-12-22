@@ -1,8 +1,11 @@
-// inspect.go holds the read-side vocabulary the admin API (ticket 09)
-// observes the cache through: which segment retention holds one entry
-// in, one entry's inspection record, and one shard's byte accounting
-// for the per-shard gauges. Pure types only; memorycache implements the
-// snapshot methods on its concrete cache.
+// inspect.go holds the read-side vocabulary the runtime observes the
+// cache through: which segment retention holds one entry in, one
+// entry's inspection record, one shard's byte accounting for the
+// per-shard gauges (all ticket 09, the admin API), and the ticket 10
+// self-audit seam — the sweep findings and the Auditor interface the
+// periodic reconcile and integrity sweeps run through. Pure types
+// and interfaces only; memorycache implements the snapshot and sweep
+// methods on its concrete cache.
 
 package domain
 
