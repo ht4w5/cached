@@ -1,4 +1,5 @@
-// Command cached is the entrypoint: it parses CLI flags, builds the
+// Command cached is the entrypoint: it parses CLI flags, loads the YAML
+// configuration (flags override it, defaults sit underneath), builds the
 // logger, composes the origin, serving use case, and HTTP listener, and
 // runs the lifecycle until SIGINT/SIGTERM.
 package main
@@ -11,11 +12,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/spf13/pflag"
 
 	"github.com/ht4w5/cached/internal/app"
+	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/httpapi"
 	"github.com/ht4w5/cached/internal/infra/logging"
@@ -24,8 +25,6 @@ import (
 // version is overridable at build time with
 // -ldflags "-X main.version=<git describe>".
 var version = "dev"
-
-const defaultListenAddr = "127.0.0.1:8080"
 
 func main() {
 	os.Exit(mainExit())
@@ -40,15 +39,17 @@ func mainExit() int {
 	return run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 }
 
-// run parses args, composes the service, and serves until ctx is
-// canceled. In this slice CLI flags drive everything; YAML configuration
-// and its flags arrive with the config foundation.
+// run parses args, resolves the effective configuration (flag > config
+// file > default), composes the service, and serves until ctx is
+// canceled.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var (
-		listen    string
-		root      string
-		logLevel  string
-		logFormat string
+		configPath string
+		listen     string
+		root       string
+		cacheSize  string
+		logLevel   string
+		logFormat  string
 	)
 	fs := pflag.NewFlagSet("cached", pflag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -57,11 +58,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Usage: cached [flags]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	fs.StringVarP(&listen, "listen", "l", defaultListenAddr,
-		`listen address: "127.0.0.1:8080" or "unix:/run/cached/cached.sock"`)
+	fs.StringVarP(&configPath, "config", "c", "",
+		`path to YAML config (default "`+config.DefaultPath+`" when that file exists)`)
+	fs.StringVarP(&listen, "listen", "l", "",
+		`listen address: "127.0.0.1:8080" or "unix:/run/cached/cached.sock" (default "127.0.0.1:8080")`)
 	fs.StringVarP(&root, "root", "r", "", "repository root directory to serve (required)")
-	fs.StringVar(&logLevel, "log-level", "info", "log level: debug|info|warn|error")
-	fs.StringVar(&logFormat, "log-format", "json", "log format: json|console")
+	fs.StringVar(&cacheSize, "cache-size", "",
+		`cache cap, e.g. "40GiB" (overrides cache.max_size)`)
+	fs.StringVar(&logLevel, "log-level", "", "log level: debug|info|warn|error (default \"info\")")
+	fs.StringVar(&logFormat, "log-format", "", "log format: json|console (default \"json\")")
+	checkConfig := fs.Bool("check-config", false, "validate the configuration and exit")
 	showVer := fs.BoolP("version", "v", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, pflag.ErrHelp) {
@@ -76,18 +82,37 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "cached version "+version)
 		return 0
 	}
-	if root == "" {
-		fmt.Fprintln(stderr, "cached: --root is required")
-		return 1
-	}
 
-	log, err := logging.New(logLevel, logFormat, stderr)
+	cfg, err := config.Load(configPath, config.CLI{
+		Listen:    listen,
+		Root:      root,
+		CacheSize: cacheSize,
+		LogLevel:  logLevel,
+		LogFormat: logFormat,
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, "cached:", err)
 		return 1
 	}
 
-	origin, err := fsorigin.New(root)
+	if *checkConfig {
+		fmt.Fprintln(stdout, "config OK")
+		return 0
+	}
+
+	log, err := logging.New(cfg.Log.Level, cfg.Log.Format, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "cached:", err)
+		return 1
+	}
+	if cfg.SourcePath != "" {
+		log.Info().
+			Str("config_file", cfg.SourcePath).
+			Str("listen", cfg.Server.Listen).
+			Msg("config loaded")
+	}
+
+	origin, err := fsorigin.New(cfg.Server.Root)
 	if err != nil {
 		fmt.Fprintln(stderr, "cached:", err)
 		return 1
@@ -97,16 +122,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	srv := httpapi.New(
 		httpapi.NewHandler(app.NewFileServer(origin)),
 		httpapi.Options{
-			ListenAddr:     listen,
-			H2C:            true, // h2c (prior knowledge) + HTTP/1.1 on one listener
-			ReadTimeout:    30 * time.Second,
-			WriteTimeout:   0, // unlimited: large slow downloads must not be cut
-			IdleTimeout:    120 * time.Second,
-			MaxHeaderBytes: 16 << 10,
+			ListenAddr:     cfg.Server.Listen,
+			UnixSocketMode: cfg.Server.UnixSocketMode,
+			H2C:            cfg.HTTP.H2C, // h2c (prior knowledge) + HTTP/1.1 on one listener
+			ReadTimeout:    cfg.HTTP.ReadTimeout,
+			WriteTimeout:   cfg.HTTP.WriteTimeout, // 0 = unlimited: large slow downloads must not be cut
+			IdleTimeout:    cfg.HTTP.IdleTimeout,
+			MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
 		},
 	)
 
-	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: 30 * time.Second}); err != nil {
+	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: cfg.HTTP.ShutdownTimeout}); err != nil {
 		log.Error().Err(err).Msg("startup failed")
 		return 1
 	}

@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ht4w5/cached/internal/infra/config"
 )
 
 // TestMain lets the test binary act as a real `cached` child process: the
@@ -21,6 +23,10 @@ import (
 // flags in CACHED_TEST_ARGS, so the genuine signal wiring (NotifyContext →
 // Run → exit 0) is exercised, not a stub.
 func TestMain(m *testing.M) {
+	// Flags-only runs must stay deterministic: never let the test process
+	// probe the machine's real default config path.
+	config.DefaultPath = filepath.Join(os.TempDir(), "cached-test-no-default-config.yaml")
+	_ = os.Remove(config.DefaultPath)
 	if os.Getenv("CACHED_TEST_CHILD") == "1" {
 		os.Args = append([]string{"cached"}, strings.Fields(os.Getenv("CACHED_TEST_ARGS"))...)
 		os.Exit(mainExit())
@@ -188,6 +194,140 @@ func TestRunServesFilesAndStopsOnContextCancel(t *testing.T) {
 	}
 	if !strings.Contains(logs, `"message":"stopped"`) {
 		t.Errorf("stderr missing stopped log: %q", logs)
+	}
+}
+
+// writeMainConfig writes a YAML config file and returns its path.
+func writeMainConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConfigFileDrivesServerAndIsLogged(t *testing.T) {
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+	path := writeMainConfig(t, "server:\n  listen: unix:"+sock+"\n  root: "+repo+"\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-c", path}, &stdout, &stderr)
+	}()
+
+	client := unixSocketClient(sock)
+	waitForServer(t, client, "http://cached/file.txt")
+
+	// The config file load is logged with the effective listen address.
+	logs := stderr.String()
+	if !strings.Contains(logs, `"message":"config loaded"`) {
+		t.Errorf("stderr missing config-loaded log: %q", logs)
+	}
+	if !strings.Contains(logs, `"config_file":"`+path+`"`) {
+		t.Errorf("config-loaded log missing the file path: %q", logs)
+	}
+	if !strings.Contains(logs, `"listen":"unix:`+sock+`"`) {
+		t.Errorf("config-loaded log missing effective listen: %q", logs)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel")
+	}
+}
+
+func TestListenFlagBeatsConfigListen(t *testing.T) {
+	repo := newCLIRepo(t)
+	configSock := filepath.Join(t.TempDir(), "from-config.sock")
+	flagSock := filepath.Join(t.TempDir(), "from-flag.sock")
+	path := writeMainConfig(t, "server:\n  listen: unix:"+configSock+"\n  root: "+repo+"\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-c", path, "-l", "unix:" + flagSock}, &stdout, &stderr)
+	}()
+
+	// The flag address is the one that serves; the config address never
+	// would have answered.
+	waitForServer(t, unixSocketClient(flagSock), "http://cached/file.txt")
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel")
+	}
+	if !strings.Contains(stderr.String(), `"listen":"unix:`+flagSock+`"`) {
+		t.Errorf("config-loaded log shows %q, want the flag's address", stderr.String())
+	}
+}
+
+func TestCheckConfigExitsZeroWithoutServing(t *testing.T) {
+	repo := newCLIRepo(t)
+	path := writeMainConfig(t, "server:\n  listen: 127.0.0.1:8080\n  root: "+repo+"\nhttp:\n  read_timeout: 45s\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-c", path, "--check-config"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "config OK") {
+		t.Errorf("stdout = %q, want a config OK confirmation", stdout.String())
+	}
+	if out := stderr.String(); strings.Contains(out, "listening") {
+		t.Errorf("--check-config started serving: %q", out)
+	}
+}
+
+func TestCheckConfigWithInvalidFileFails(t *testing.T) {
+	path := writeMainConfig(t, "server:\n  root: /srv/mirror\nhttp:\n  read_timeout: soonish\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-c", path, "--check-config"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("exit code = 0, want failure")
+	}
+	if !strings.Contains(stderr.String(), "http.read_timeout") {
+		t.Errorf("stderr = %q, want the offending key", stderr.String())
+	}
+}
+
+func TestMissingConfigFileIsAClearStartupError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.yaml")
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-c", missing, "-r", newCLIRepo(t)}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("exit code = 0, want failure")
+	}
+	for _, want := range []string{"config file", missing} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want mentioning %q", stderr.String(), want)
+		}
+	}
+}
+
+func TestCacheSizeFlagIsValidated(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-r", newCLIRepo(t), "--cache-size", "bogus"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("exit code = 0, want failure")
+	}
+	if !strings.Contains(stderr.String(), "--cache-size") {
+		t.Errorf("stderr = %q, want naming --cache-size", stderr.String())
 	}
 }
 
