@@ -62,6 +62,7 @@ type Config struct {
 	Server Server
 	HTTP   HTTP
 	Log    Log
+	Cache  Cache
 
 	// SourcePath is the config file actually read; empty when the
 	// effective configuration came from flags and defaults alone.
@@ -99,6 +100,16 @@ type Log struct {
 	Format string
 }
 
+// Cache carries the parts of the YAML `cache` section parsed by this
+// slice. Only max_size is read today; the full key set and all semantics
+// arrive with the cache slice.
+type Cache struct {
+	// MaxSize is resolved from --cache-size / cache.max_size and parsed
+	// honestly, but consumed by nothing yet — the cache slice gives it
+	// semantics and its 1GiB default. 0 = unset.
+	MaxSize int64
+}
+
 // Load resolves the effective configuration. A non-empty path must name
 // a readable YAML file; an empty path probes DefaultPath and silently
 // falls back to flags and defaults when it is absent. Malformed values
@@ -133,6 +144,14 @@ type fileConfig struct {
 	Server serverFile `yaml:"server"`
 	HTTP   httpFile   `yaml:"http"`
 	Log    logFile    `yaml:"log"`
+
+	// Sections owned by later feature slices are captured raw: their
+	// semantics and full key sets arrive with those slices, so files
+	// written against them must not break loading here.
+	Cache     yaml.Node `yaml:"cache"` // only max_size is parsed today
+	Admin     yaml.Node `yaml:"admin"`
+	Autoindex yaml.Node `yaml:"autoindex"`
+	Rules     yaml.Node `yaml:"rules"`
 }
 
 type serverFile struct {
@@ -181,6 +200,13 @@ func describeNode(node *yaml.Node) string {
 	default:
 		return fmt.Sprintf("node of kind %d", node.Kind)
 	}
+}
+
+// cacheFile reads only the cache keys with shipped parsing. The
+// sub-decode is lenient: sibling keys from later slices must not fail
+// validation here.
+type cacheFile struct {
+	MaxSize scalar `yaml:"max_size"`
 }
 
 // logFile mirrors the YAML `log` section.
@@ -269,6 +295,29 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	}
 	if err := validateLogFormat("log.format", cfg.Log.Format); err != nil {
 		return nil, err
+	}
+
+	// cache.max_size: parsed for --cache-size parity; unconsumed beyond
+	// that until the cache slice lands.
+	if file.Cache.Kind != 0 {
+		var c cacheFile
+		if err := file.Cache.Decode(&c); err != nil {
+			return nil, fmt.Errorf("cache: %w", err)
+		}
+		if c.MaxSize != "" {
+			n, err := ParseSize(string(c.MaxSize))
+			if err != nil {
+				return nil, fmt.Errorf("cache.max_size: %w", err)
+			}
+			cfg.Cache.MaxSize = n
+		}
+	}
+	if cli.CacheSize != "" { // the flag wins over the file
+		n, err := ParseSize(cli.CacheSize)
+		if err != nil {
+			return nil, fmt.Errorf("--cache-size: %w", err)
+		}
+		cfg.Cache.MaxSize = n
 	}
 	return cfg, validate(cfg)
 }

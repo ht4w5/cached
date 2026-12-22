@@ -363,6 +363,121 @@ func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsUnshippedSections(t *testing.T) {
+	// cache, admin, autoindex, and rules belong to later feature slices.
+	// Their keys must not break loading: the full key sets arrive with those
+	// slices, so existing operator files keep working as each one ships.
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+http:
+  read_timeout: 45s
+cache:
+  max_size: 40GiB
+  shards: 64
+  admission_weight: hybrid
+admin:
+  listen: 0.0.0.0:9090
+autoindex:
+  mode: json
+rules:
+  - match: { path_suffix: .iso }
+    cache: never
+`)
+
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.HTTP.ReadTimeout != 45*time.Second {
+		t.Errorf("read timeout = %v, want 45s from the shipped section", cfg.HTTP.ReadTimeout)
+	}
+	if cfg.Cache.MaxSize != 40<<30 {
+		t.Errorf("cache max size = %d, want 40GiB", cfg.Cache.MaxSize)
+	}
+}
+
+func TestCacheSizeFlagBeatsYAMLKey(t *testing.T) {
+	path := writeConfig(t, "cache:\n  max_size: 1GiB\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror", CacheSize: "2GiB"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.MaxSize != 2<<30 {
+		t.Errorf("cache max size = %d, want the flag's 2GiB", cfg.Cache.MaxSize)
+	}
+}
+
+func TestCacheSizePlumbingRejectsBadValues(t *testing.T) {
+	// The flag and the YAML key are parsed-but-unconsumed until the cache
+	// slice (ticket 03) gives them semantics — but parsing stays honest.
+	_, err := Load(writeConfig(t, "cache:\n  max_size: bogus\n"), CLI{Root: "/srv/mirror"})
+	if err == nil {
+		t.Fatal("Load with cache.max_size: bogus succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `cache.max_size: invalid size "bogus"`) {
+		t.Errorf("error = %q, want naming cache.max_size", err)
+	}
+
+	_, err = Load("", CLI{Root: "/srv/mirror", CacheSize: "9GB"})
+	if err == nil {
+		t.Fatal("Load with --cache-size 9GB succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), `--cache-size: invalid size "9GB"`) {
+		t.Errorf("error = %q, want naming --cache-size", err)
+	}
+}
+
+func TestLoadNullUnshippedSectionsStillLoad(t *testing.T) {
+	// A section key left empty is legal YAML; unshipped sections must
+	// not break loading whatever shape they arrive in (as long as it is
+	// syntactically valid and, when present as a mapping, key-tolerant).
+	for _, body := range []string{
+		"cache:\n",
+		"cache: ~\n",
+		"admin:\n",
+		"autoindex: ~\n",
+	} {
+		if _, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"}); err != nil {
+			t.Errorf("Load(%q): %v, want success", body, err)
+		}
+	}
+}
+
+func TestLoadUnknownKeysInShippedSectionsFail(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"typo in server",
+			"server:\n  lisen: 127.0.0.1:8080\n",
+			"field lisen not found",
+		},
+		{
+			"typo in http",
+			"http:\n  read_timout: 30s\n",
+			"field read_timout not found",
+		},
+		{
+			"unknown top-level section",
+			"netwerk:\n  listen: x\n",
+			"field netwerk not found",
+		},
+	}
+	for _, tt := range tests {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("%s: Load succeeded, want error", tt.name)
+		}
+		if !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error = %q, want containing %q", tt.name, err, tt.want)
+		}
+	}
+}
+
 func TestLoadMalformedHTTPValuesFailWithKeyNames(t *testing.T) {
 	tests := []struct {
 		body string
