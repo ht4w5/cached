@@ -35,6 +35,11 @@ func newShard(quota int64, policy domain.Policy) *shard {
 func (s *shard) reserve(need int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// An entry larger than the shard's whole quota can never fit;
+	// evicting to discover that would throw away hot data for nothing.
+	if need > s.acc.quota {
+		return false
+	}
 	if s.acc.total()+need <= s.acc.quota {
 		s.acc.reserved.Add(need)
 		return true

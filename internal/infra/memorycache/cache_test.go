@@ -230,6 +230,94 @@ func TestFillDropsEntryWhenFileGrewMidRead(t *testing.T) {
 	}
 }
 
+// value returns n bytes of deterministic origin content.
+func value(n int) []byte {
+	return bytes.Repeat([]byte("0123456789"), n/10+1)[:n]
+}
+
+// cacheFill fills key with a value of the given size, returning the
+// fill outcome for the caller's behavioral assertions.
+func cacheFill(t *testing.T, c *memorycache.Cache, key string, valueLen int) (*domain.Entry, bool, error) {
+	t.Helper()
+	return c.Fill(key, &fakeFile{content: value(valueLen), size: int64(valueLen), errAt: -1, err: io.ErrClosedPipe})
+}
+
+func TestFillEvictsLeastRecentlyUsedToMakeRoom(t *testing.T) {
+	// Two entries fit the cap exactly; the third evicts the least
+	// recently used. A lookup keeps an entry hot, so the untouched one
+	// is the victim.
+	const (
+		valueLen = 100
+		entry    = int64(1 + valueLen + domain.EntryOverhead) // key "a"/"b"/"c"
+	)
+	cache := newCache(t, 2*entry, 1)
+	if _, stored, err := cacheFill(t, cache, "a", valueLen); err != nil || !stored {
+		t.Fatalf("fill a: stored=%t err=%v", stored, err)
+	}
+	if _, stored, err := cacheFill(t, cache, "b", valueLen); err != nil || !stored {
+		t.Fatalf("fill b: stored=%t err=%v", stored, err)
+	}
+	if _, ok := cache.Lookup("a"); !ok { // a becomes the most recently used
+		t.Fatal("lookup a: miss, want hit")
+	}
+
+	if _, stored, err := cacheFill(t, cache, "c", valueLen); err != nil || !stored {
+		t.Fatalf("fill c under pressure: stored=%t err=%v (want eviction to make room)", stored, err)
+	}
+	if _, ok := cache.Lookup("b"); ok {
+		t.Error("lookup b after eviction: hit, want miss (b was the LRU tail)")
+	}
+	for _, hot := range []string{"a", "c"} {
+		if _, ok := cache.Lookup(hot); !ok {
+			t.Errorf("lookup %s after eviction: miss, want hit", hot)
+		}
+	}
+	st := cache.Stats()
+	if st.Entries != 2 {
+		t.Errorf("entries = %d, want 2", st.Entries)
+	}
+	if st.Evictions != 1 {
+		t.Errorf("evictions = %d, want 1", st.Evictions)
+	}
+	if st.AccountedBytes != 2*entry {
+		t.Errorf("accounted bytes = %d, want %d (two entries)", st.AccountedBytes, 2*entry)
+	}
+}
+
+func TestFillNeverEvictsForAnEntryThatCannotFit(t *testing.T) {
+	// An entry larger than the shard's whole quota can never fit;
+	// evicting everything to discover that would throw away hot data for
+	// nothing. The fill is simply not cached.
+	const (
+		valueLen = 100
+		entry    = int64(1 + valueLen + domain.EntryOverhead)
+	)
+	cache := newCache(t, 2*entry, 1)
+	for _, key := range []string{"a", "b"} {
+		if _, stored, err := cacheFill(t, cache, key, valueLen); err != nil || !stored {
+			t.Fatalf("fill %s: stored=%t err=%v", key, stored, err)
+		}
+	}
+
+	_, stored, err := cacheFill(t, cache, "big", 4096)
+	if err != nil {
+		t.Fatalf("fill of an over-quota entry: %v, want no error", err)
+	}
+	if stored {
+		t.Error("fill of an over-quota entry stored it, want refusal")
+	}
+	for _, key := range []string{"a", "b"} {
+		if _, ok := cache.Lookup(key); !ok {
+			t.Errorf("lookup %s after the refused fill: miss, want hit (nothing should have been evicted)", key)
+		}
+	}
+	st := cache.Stats()
+	if st.Entries != 2 || st.Evictions != 0 {
+		t.Errorf("entries = %d evictions = %d, want 2 and 0 (the impossible fill evicts nothing)",
+			st.Entries, st.Evictions)
+	}
+}
+
 func TestNewRejectsInvalidOptions(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
