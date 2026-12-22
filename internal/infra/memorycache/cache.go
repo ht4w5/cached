@@ -46,12 +46,17 @@ type Options struct {
 type Cache struct {
 	shards []*shard
 
-	// Serving counters (decisions, bytes delivered, fills by mode) for
-	// the later admin/metrics slice; the memory counters live on the
-	// shards.
+	// Serving counters (decisions, bytes delivered, fills by mode, and
+	// the rule-forced decisions of ticket 07) for the later admin/metrics
+	// slice; the memory counters live on the shards.
 	hits, misses, bypasses, stales atomic.Int64
 	bytesFromCache, bytesFromDisk  atomic.Int64
 	syncFills, asyncFills          atomic.Int64
+
+	ruleNeverBypasses    atomic.Int64
+	ruleForcedAdmissions atomic.Int64
+	ruleForcedFills      atomic.Int64
+	ruleCapRefusals      atomic.Int64
 }
 
 // compile-time interface check.
@@ -113,6 +118,23 @@ func (c *Cache) Evict(key string) bool {
 // reserve-before-read: stat, atomically reserve the accounted bytes,
 // read at most the reserved size, and only then store.
 func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
+	return c.fill(key, f, false)
+}
+
+// FillAlways is Fill with the retention admission test waived: a
+// `cache: always` rule forced the candidate (ticket 07). The sketch
+// still records the access — only the admission verdict is not
+// honored. The hard cap still binds (ADR-0002): a candidate that
+// cannot fit under it reports domain.ErrCapRefused and is not stored.
+func (c *Cache) FillAlways(key string, f domain.File) (*domain.Entry, bool, error) {
+	return c.fill(key, f, true)
+}
+
+// fill is the shared reserve-before-read pipeline. With force, the
+// admission verdict is waived but the access is still recorded, and a
+// reservation that cannot fit reports the cap refusal for the caller
+// to stream and warn (the cap is never overridable).
+func (c *Cache) fill(key string, f domain.File, force bool) (*domain.Entry, bool, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, false, fmt.Errorf("stat origin for fill %s: %w", key, err)
@@ -120,12 +142,15 @@ func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
 	s := c.shard(key)
 	need := accountedBytes(key, st.Size)
 	s.mu.Lock()
-	admitted := s.policy.Admit(key, need)
+	admitted := s.policy.Admit(key, need) // records the access; the verdict binds only on the normal path
 	s.mu.Unlock()
-	if !admitted {
+	if !admitted && !force {
 		return nil, false, nil // retention policy rejected the candidate
 	}
 	if !s.reserve(need) {
+		if force {
+			return nil, false, fmt.Errorf("%w: forced fill of %s needs %d accounted bytes", domain.ErrCapRefused, key, need)
+		}
 		return nil, false, nil // cannot fit under the cap: not cached
 	}
 
@@ -191,6 +216,20 @@ func (c *Cache) RecordFill(mode domain.FillMode) {
 	}
 }
 
+// RecordRuleDecision counts one rule-forced decision (ticket 07).
+func (c *Cache) RecordRuleDecision(kind domain.RuleDecisionKind) {
+	switch kind {
+	case domain.RuleNeverBypass:
+		c.ruleNeverBypasses.Add(1)
+	case domain.RuleForcedAdmission:
+		c.ruleForcedAdmissions.Add(1)
+	case domain.RuleForcedFill:
+		c.ruleForcedFills.Add(1)
+	case domain.RuleAlwaysCapRefusal:
+		c.ruleCapRefusals.Add(1)
+	}
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
 	st := domain.Stats{
@@ -202,6 +241,11 @@ func (c *Cache) Stats() domain.Stats {
 		BytesServedFromDisk:  c.bytesFromDisk.Load(),
 		SyncFills:            c.syncFills.Load(),
 		AsyncFills:           c.asyncFills.Load(),
+
+		RuleNeverBypasses:     c.ruleNeverBypasses.Load(),
+		RuleForcedAdmissions:  c.ruleForcedAdmissions.Load(),
+		RuleForcedFills:       c.ruleForcedFills.Load(),
+		RuleAlwaysCapRefusals: c.ruleCapRefusals.Load(),
 	}
 	for _, s := range c.shards {
 		s.mu.Lock()
