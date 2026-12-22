@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,7 +88,14 @@ func newTestServer(t *testing.T) *httptest.Server {
 type cacheOptions struct {
 	cap          int64
 	maxEntrySize int64
+	syncFillMax  int64
 	shards       int
+}
+
+// accountedFor recomputes the per-entry charge against the cap from the
+// ADR-0002 formula, independently of the implementation.
+func accountedFor(key string, size int64) int64 {
+	return int64(len(key)) + size + domain.EntryOverhead
 }
 
 // countingSource wraps a FileSource and counts origin opens, so tests
@@ -102,9 +111,30 @@ func (c *countingSource) Open(name string) (domain.File, error) {
 }
 
 // newCachedServer starts the real handler over a fixture repository and
-// an in-memory cache, wrapping the origin in a counting source.
+// an in-memory cache, wrapping the origin in a counting source. Zero
+// syncFillMax keeps every fixture miss in sync territory (ticket 03's
+// behavior); async-path tests set a small cutoff explicitly.
 func newCachedServer(t *testing.T, o cacheOptions) (*httptest.Server, *countingSource, *memorycache.Cache) {
 	t.Helper()
+	srv, src, cache, _ := newCachedServerFS(t, o)
+	return srv, src, cache
+}
+
+// drainLoaders stops and drains the server's background loaders with a
+// bounded deadline, so a failed test never hangs in cleanup.
+func drainLoaders(files *app.FileServer) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = files.Shutdown(ctx)
+}
+
+// newCachedServerFS is newCachedServer plus the FileServer handle, for
+// the fill-mode tests that observe the lifecycle (background loaders).
+func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countingSource, *memorycache.Cache, *app.FileServer) {
+	t.Helper()
+	if o.syncFillMax == 0 {
+		o.syncFillMax = 1 << 30
+	}
 	origin, err := fsorigin.New(newFixtureRepo(t))
 	if err != nil {
 		t.Fatalf("fsorigin.New: %v", err)
@@ -115,9 +145,116 @@ func newCachedServer(t *testing.T, o cacheOptions) (*httptest.Server, *countingS
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, o.maxEntrySize)))
+	files := app.NewFileServer(src, cache, o.maxEntrySize, o.syncFillMax)
+	srv := httptest.NewServer(NewHandler(files))
+
+	// Cleanup order (LIFO): drain the loaders, then close the server.
 	t.Cleanup(srv.Close)
-	return srv, src, cache
+	t.Cleanup(func() { drainLoaders(files) })
+	return srv, src, cache, files
+}
+
+// gatedSource stages origin reads that must not finish until the test
+// releases them: the first Read of every handle on the scripted name
+// delivers one byte (so a response starts streaming immediately), and
+// every later Read blocks until the gate closes. Stat passes through
+// but is counted — the coalescing tests wait for "every request has
+// passed the miss decision", and a buffered count of started first
+// reads gives the async tests "every request is streaming".
+type gatedSource struct {
+	domain.FileSource
+	name  string
+	stats atomic.Int64
+
+	gate    chan struct{}
+	release sync.Once
+	started chan struct{}
+}
+
+func newGatedSource(src domain.FileSource, name string) *gatedSource {
+	return &gatedSource{
+		FileSource: src,
+		name:       name,
+		gate:       make(chan struct{}),
+		started:    make(chan struct{}, 32),
+	}
+}
+
+// releaseGate closes the gate so every blocked read proceeds; it is
+// idempotent and safe from cleanup.
+func (g *gatedSource) releaseGate() { g.release.Do(func() { close(g.gate) }) }
+
+func (g *gatedSource) Stat(name string) (domain.FileStat, error) {
+	if name == g.name {
+		g.stats.Add(1)
+	}
+	return g.FileSource.Stat(name)
+}
+
+func (g *gatedSource) Open(name string) (domain.File, error) {
+	f, err := g.FileSource.Open(name)
+	if err != nil || name != g.name {
+		return f, err
+	}
+	return &gatedFile{File: f, g: g}, nil
+}
+
+func (g *gatedSource) noteStarted() {
+	select {
+	case g.started <- struct{}{}:
+	default:
+	}
+}
+
+// gatedFile delivers one byte per handle, then blocks every further
+// read on the owning source's gate.
+type gatedFile struct {
+	domain.File
+	g    *gatedSource
+	sent bool
+}
+
+func (f *gatedFile) Read(p []byte) (int, error) {
+	if !f.sent && len(p) > 0 {
+		f.sent = true
+		n, err := f.File.Read(p[:1])
+		if n > 0 {
+			f.g.noteStarted()
+		}
+		return n, err
+	}
+	<-f.g.gate
+	return f.File.Read(p)
+}
+
+// newGatedServer is newCachedServerFS with one fixture file's reads
+// gated: they deliver one byte and then block until releaseGate.
+func newGatedServer(t *testing.T, o cacheOptions, name string) (*httptest.Server, *countingSource, *memorycache.Cache, *app.FileServer, *gatedSource) {
+	t.Helper()
+	if o.syncFillMax == 0 {
+		o.syncFillMax = 1 << 30
+	}
+	origin, err := fsorigin.New(newFixtureRepo(t))
+	if err != nil {
+		t.Fatalf("fsorigin.New: %v", err)
+	}
+	t.Cleanup(func() { origin.Close() })
+	src := &countingSource{FileSource: origin}
+	gate := newGatedSource(src, name)
+	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: o.shards})
+	if err != nil {
+		t.Fatalf("memorycache.New: %v", err)
+	}
+	files := app.NewFileServer(gate, cache, o.maxEntrySize, o.syncFillMax)
+	srv := httptest.NewServer(NewHandler(files))
+
+	// Cleanup order (LIFO): release the gate first so blocked handlers and
+	// loaders finish, then drain the loaders, then close the server — a
+	// failing test must never hang on a gated read.
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(gate.releaseGate)
+	return srv, src, cache, files, gate
 }
 
 func TestGetServesFileWithDownloadHeaders(t *testing.T) {
@@ -512,32 +649,116 @@ func TestOversizedFileStreamsBypassAndIsNeverStored(t *testing.T) {
 	}
 }
 
-// flakySource wraps a FileSource and serves one scripted origin file
+func TestConcurrentSyncMissesShareOneFill(t *testing.T) {
+	// The ticket's coalescing contract: N concurrent misses for the same
+	// path coalesce into exactly one fill — one origin read — and every
+	// waiter is served from the shared result (MISS from RAM). The gated
+	// origin holds the fill open until all requests have piled onto it,
+	// so the burst genuinely overlaps; the fill counters and the origin
+	// open count prove exactly one fill ran.
+	const n = 8
+	srv, src, cache, _, gate := newGatedServer(t, cacheOptions{
+		cap:          1 << 20,
+		maxEntrySize: 1 << 30,
+		syncFillMax:  1 << 20, // file.txt is sync territory
+		shards:       32,
+	}, "file.txt")
+
+	type result struct {
+		status string
+		body   string
+	}
+	results := make(chan result, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := srv.Client().Get(srv.URL + "/file.txt")
+			if err != nil {
+				t.Errorf("concurrent GET: %v", err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			results <- result{status: resp.Header.Get("Cached-Status"), body: string(body)}
+		}()
+	}
+	close(start)
+
+	// Every request has missed, statted, and is a handful of instructions
+	// from the singleflight entry once the gated file's stat count reaches
+	// n while the one fill holds its reservation.
+	deadline := time.Now().Add(5 * time.Second)
+	for gate.stats.Load() < n || cache.Stats().ReservedBytes != accountedFor("file.txt", fileSize) {
+		if time.Now().After(deadline) {
+			t.Fatalf("fill not in flight under all requests: stats=%d reserved=%d",
+				gate.stats.Load(), cache.Stats().ReservedBytes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Let every waiter enter the singleflight before the fill completes.
+	time.Sleep(50 * time.Millisecond)
+	gate.releaseGate()
+
+	wg.Wait()
+	close(results)
+	for r := range results {
+		if r.status != "MISS" {
+			t.Errorf("coalesced waiter Cached-Status = %q, want MISS", r.status)
+		}
+		if r.body != fileContent() {
+			t.Error("coalesced waiter body differs from the origin bytes")
+		}
+	}
+
+	if got := src.opens.Load(); got != 1 {
+		t.Errorf("origin opens = %d, want 1 (one fill serves all waiters)", got)
+	}
+	st := cache.Stats()
+	if st.SyncFills != 1 || st.AsyncFills != 0 {
+		t.Errorf("fills sync/async = %d/%d, want 1/0", st.SyncFills, st.AsyncFills)
+	}
+	if st.Hits != 0 || st.Misses != n || st.Bypasses != 0 {
+		t.Errorf("decisions hit/miss/bypass = %d/%d/%d, want 0/%d/0", st.Hits, st.Misses, st.Bypasses, n)
+	}
+	if st.Entries != 1 || st.ReservedBytes != 0 {
+		t.Errorf("cache after coalesced fill: entries=%d reserved=%d, want 1/0", st.Entries, st.ReservedBytes)
+	}
+	if st.BytesServedFromCache != n*fileSize {
+		t.Errorf("bytes served from cache = %d, want %d", st.BytesServedFromCache, n*fileSize)
+	}
+}
+
+// flakySource wraps a FileSource and stages one scripted origin file
 // whose read fails partway, staging a fill failure through the HTTP
-// seam.
+// seam. Only the first open serves the broken handle; later opens
+// return the real file — the fallback stream after a failed fill uses
+// a fresh handle, which succeeds the way a re-opened origin would.
 type flakySource struct {
 	domain.FileSource
 	name    string
 	content []byte
 	failAt  int
+	opens   atomic.Int64
 }
 
 func (s *flakySource) Open(name string) (domain.File, error) {
-	if name == s.name {
+	if name == s.name && s.opens.Add(1) == 1 {
 		return &failingFile{content: s.content, failAt: s.failAt}, nil
 	}
 	return s.FileSource.Open(name)
 }
 
 // failingFile reads fine until failAt, then errors — the origin read
-// dies mid-fill. The first Seek marks the file recovered: the re-read
-// that streams the fallback response succeeds, as a real handle would
-// after the failed fill pass.
+// dies mid-fill. The handle is single-use: once broken it never
+// recovers, as a genuinely bad read pass would not.
 type failingFile struct {
-	content   []byte
-	failAt    int
-	off       int
-	recovered bool
+	content []byte
+	failAt  int
+	off     int
 }
 
 func (f *failingFile) Stat() (domain.FileStat, error) {
@@ -545,16 +766,11 @@ func (f *failingFile) Stat() (domain.FileStat, error) {
 }
 
 func (f *failingFile) Read(p []byte) (int, error) {
-	if !f.recovered {
-		if f.off+len(p) > f.failAt {
-			p = p[:f.failAt-f.off]
-		}
-		if f.off >= f.failAt {
-			return 0, io.ErrClosedPipe
-		}
+	if f.off >= f.failAt {
+		return 0, io.ErrClosedPipe
 	}
-	if f.off >= len(f.content) {
-		return 0, io.EOF
+	if f.off+len(p) > f.failAt {
+		p = p[:f.failAt-f.off]
 	}
 	n := copy(p, f.content[f.off:])
 	f.off += n
@@ -570,7 +786,6 @@ func (f *failingFile) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekEnd:
 		f.off = len(f.content) + int(offset)
 	}
-	f.recovered = true
 	return int64(f.off), nil
 }
 
@@ -578,7 +793,8 @@ func (f *failingFile) Close() error { return nil }
 
 func TestFailedFillStillServesOriginBytes(t *testing.T) {
 	// A fill whose origin read fails must not 500 and must not poison
-	// the path: the client still gets the origin bytes (streamed,\t// BYPASS), and nothing is stored.
+	// the path: the client still gets the origin bytes, streamed from a
+	// fresh origin handle (BYPASS), and nothing is stored.
 	origin, err := fsorigin.New(newFixtureRepo(t))
 	if err != nil {
 		t.Fatalf("fsorigin.New: %v", err)
@@ -589,7 +805,9 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
-	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, 1<<30)))
+	files := app.NewFileServer(src, cache, 1<<30, 1<<30)
+	t.Cleanup(func() { drainLoaders(files) })
+	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
 
 	resp, err := srv.Client().Get(srv.URL + "/file.txt")

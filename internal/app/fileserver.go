@@ -21,6 +21,12 @@ import (
 // rejected by origin confinement.
 var ErrNotFound = errors.New("not found")
 
+// errFillNotStored reports that a fill ran but produced no entry: the
+// reservation was refused under the hard cap, admission rejected the
+// candidate, or the file grew mid-read (ADR-0002). The caller streams
+// the origin instead — silently, by design.
+var errFillNotStored = errors.New("fill not stored")
+
 // ServeFile is one resolved response, ready for http.ServeContent: the
 // decision that produced it, the content to serve, and the metadata
 // for headers and conditional requests.
@@ -64,22 +70,34 @@ type FileServer struct {
 	src          domain.FileSource
 	cache        domain.Cache
 	maxEntrySize int64
+	syncFillMax  int64
+
+	// Fill-mode machinery (coalesce.go): per-key singleflight for sync
+	// fills, spawn dedup and lifecycle bookkeeping for background
+	// loaders.
+	fills coalescer
 }
 
 // NewFileServer builds the use case over one origin and one cache.
 // maxEntrySize is the admission cutoff: origin files larger than it
-// are streamed (BYPASS) and never stored.
-func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize int64) *FileServer {
-	return &FileServer{src: src, cache: cache, maxEntrySize: maxEntrySize}
+// are streamed (BYPASS) and never stored. syncFillMax is the sync-fill
+// cutoff: misses at or below it fill synchronously while the request
+// waits; larger misses stream immediately as one background loader
+// fills (GLOSSARY: Fill, Loader).
+func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64) *FileServer {
+	if syncFillMax < 0 {
+		syncFillMax = 0 // every miss async; config validation keeps this unreachable
+	}
+	return &FileServer{src: src, cache: cache, maxEntrySize: maxEntrySize, syncFillMax: syncFillMax}
 }
 
 // ServePath resolves the request URL path (which always begins with
 // "/"). The lookup happens first: a hit serves from RAM without
-// touching the origin. A miss stats the origin file — over the
-// admission cutoff it streams (BYPASS, never stored); otherwise the
-// cache fills it under the reserve-before-read protocol and the
-// response serves from RAM (MISS). A fill that was not stored (hard
-// cap, grown mid-read) or failed falls back to streaming, so the
+// touching the origin. A miss stats the origin without opening a
+// handle — over the admission cutoff it streams (BYPASS, never stored);
+// otherwise the cache fills it under the reserve-before-read protocol
+// and the response serves from RAM (MISS). A fill that was not stored
+// (hard cap, grown mid-read) or failed falls back to streaming, so the
 // client always gets origin bytes. The returned error matches
 // ErrNotFound when the path is not servable.
 func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, error) {
@@ -88,6 +106,26 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 		return fromEntry(entry, domain.DecisionHit), nil
 	}
 
+	st, err := s.src.Stat(name)
+	if err != nil {
+		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+	}
+	if st.IsDir {
+		return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
+	}
+
+	// Over the admission cutoff: stream, never store.
+	if st.Size > s.maxEntrySize {
+		return s.streamOrigin(name, urlPath)
+	}
+	return s.fillSync(name, urlPath)
+}
+
+// streamOrigin streams the origin file (BYPASS, the ticket-01 origin
+// path): one fresh handle, stat'd from the handle itself so the served
+// metadata always describes the streamed bytes, and closed when the
+// response completes.
+func (s *FileServer) streamOrigin(name, urlPath string) (ServeFile, error) {
 	f, err := s.src.Open(name)
 	if err != nil {
 		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
@@ -96,32 +134,6 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 	if err != nil {
 		f.Close()
 		return ServeFile{}, fmt.Errorf("stat origin %s: %w", urlPath, err)
-	}
-	if st.IsDir {
-		f.Close()
-		return ServeFile{}, fmt.Errorf("%w: %s is a directory", ErrNotFound, urlPath)
-	}
-
-	// Over the admission cutoff: stream, never store.
-	if st.Size > s.maxEntrySize {
-		return s.stream(path.Base(name), f, st), nil
-	}
-
-	entry, stored, err := s.cache.Fill(name, f)
-	if err == nil && stored {
-		f.Close() // the entry owns the bytes now
-		return fromEntry(entry, domain.DecisionMiss), nil
-	}
-	// Not stored (hard-cap refusal, admission, or the file grew
-	// mid-read) or the read failed: stream fresh origin bytes instead.
-	st, err = f.Stat()
-	if err != nil {
-		f.Close()
-		return ServeFile{}, fmt.Errorf("restat origin %s: %w", urlPath, err)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		f.Close()
-		return ServeFile{}, fmt.Errorf("seek origin %s: %w", urlPath, err)
 	}
 	return s.stream(path.Base(name), f, st), nil
 }
