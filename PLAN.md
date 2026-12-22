@@ -108,8 +108,8 @@ Concretely:
 - `GET /metrics` (admin listener, VictoriaMetrics exposition): aggregate counters/gauges with bounded
   cardinality — hits/misses/bypass/stale/evictions, bytes served from cache vs disk, accounted+reserved
   bytes, entry count, accounting drift (reconciliation sweep) + entry integrity failures
-  (opt-in `cache.integrity_check`), per-fill-mode
-  counters, rule-decision counters (e.g. `cache: never` bypasses, `always` forced admissions, forced
+  (opt-in `cache.integrity_check`), per-shard accounted+reserved gauges (skew observability),
+  per-fill-mode counters, rule-decision counters (e.g. `cache: never` bypasses, `always` forced admissions,
   sync/async fills), and **request latency**:
   `request_duration_seconds` histogram labeled by cache decision (`hit|miss|bypass|stale`).
 - `GET /api/entries` (admin listener): per-file detail for **cached** files — size, hits, bytes served,
@@ -131,7 +131,9 @@ Two distinct limits:
 Mechanics:
 
 - Whole-file caching; **accounted bytes** per entry = `len(key) + len(value) + 256` (fixed struct
-  overhead). Sharded cache (32 shards, per-shard quota = cap/32) with atomic byte counters.
+  overhead). Sharded cache (32 shards, per-shard quota = cap/32) with atomic byte counters; per-shard
+  quotas trade a documented worst case — path-hash skew can strand up to one shard's quota (~1.25GiB at
+  40GiB) — for having no cross-shard eviction machinery; per-shard gauges in `/metrics` expose the skew.
 - **Reserve-before-read protocol**: on a fill, `stat` first, then atomically *reserve* the size; only then
   read. If reservation fails → evict from tails; still fails → skip caching. Reservation is released on
   read error and dropped if the file grew mid-read.
@@ -156,7 +158,8 @@ Mechanics:
   `bytes.Reader` (read-only view), no writable alias ever escapes the cache; enforced by `-race` in CI
   plus review — and an **opt-in** per-entry CRC32C integrity check (`cache.integrity_check: true`,
   default `false`): when enabled, CRC32C (hardware-accelerated, stdlib `hash/crc32`) is computed at
-  admission and verified during the existing reconciliation sweep — failure → warn log,
+  admission and verified on its own cadence (`cache.integrity_interval`, default `10m` — hashing the whole
+  cache on the `1m` reconcile sweep would burn seconds of CPU per minute at 40GiB) — failure → warn log,
   `cached_integrity_failures` metric, auto-evict of the corrupted entry. Per-request verification
   rejected (hot-path CPU for a risk better covered by sweep + tests).
 - *GOMEMLIMIT is soft*: the GC may overshoot it by up to 50% (death-spiral protection) — which is exactly
@@ -182,6 +185,10 @@ Mechanics:
   Subsequent requests hit RAM.
 - Why async for large: TTFB for a multi-GiB ISO is decoupled from the full read; client cancellation
   doesn't abort the fill; the only cost is one extra disk read (usually absorbed by page cache).
+- **Coalescing semantics**: a streaming client never waits for a background fill — async-territory misses
+  stream immediately, and singleflight dedupes only the *spawn* of the background loader (N concurrent
+  same-key requests → exactly one loader; all N stream independently). Result-sharing singleflight exists
+  only on the sync path.
 - Under memory pressure the background fill can be dropped (reservation refused) — the entry simply never
   materializes; correctness is unaffected since the client already got the streamed copy.
 - Per-rule `fill: sync|async` override forces the mode regardless of size.
@@ -192,6 +199,11 @@ Every hit revalidates with a cheap `stat` via `os.Root` (page-cached, ~µs): if 
 evict old entry, refill, respond `STALE→MISS`. Global `revalidate_ttl` (default `0s` = every hit,
 configurable, e.g. `5s` batches staleness for very high QPS); per-rule `revalidate: <duration> | never`
 override (`never` = assume fresh, skip all revalidation — confirmed).
+Decision values are exact terms (see `GLOSSARY.md`): **HIT** served from RAM; **MISS** uncached, this
+request filled it; **BYPASS** streamed, not cached this request; **STALE** was cached, origin changed,
+this request re-filled and served fresh — so "STALE→MISS" above means evict + treat as miss + respond
+`Cached-Status: STALE`. Admin **refresh** reuses the normal fill pipeline (sync ≤ `sync_fill_max`, else
+async in background) and returns immediately: `status: refreshed | refreshing | not_cached`.
 
 ### Autoindex (replaces nginx's `autoindex on`)
 
@@ -216,6 +228,8 @@ override (`never` = assume fresh, skip all revalidation — confirmed).
   `revalidate: never` skips even that. Cosmetic staleness: per-file size/mtime shown inside a listing may
   lag an in-place file edit until revalidation — harmless (actual file GETs are always correct; consumers
   fetch by path).
+- Dotfiles: hidden from listings, still served on direct GET (nginx behavior).
+- Trailing slash: `/debian` → 301 → `/debian/` (nginx behavior), same in html and json modes.
 - Security: same `os.Root` containment — no listing outside root.
 
 ### Admin API & metrics
@@ -228,12 +242,14 @@ Separate listener (`admin.listen`, e.g. `0.0.0.0:9090`) hosting `/metrics` and `
 | GET | `/healthz` | readiness (root reachable) |
 | GET | `/api/stats` | counters snapshot (hit ratio, bytes served, evictions, fill-mode counts, rule-decision counts, latency summary, accounting drift, integrity failures) |
 | GET | `/api/entries` | dump cached file list: key, size, hits, bytes served, segment, modtime, last access; `?sort=bytes\|hits\|size\|recent&limit=N` |
-| POST | `/api/refresh?path=<rel>` | force revalidation of a cached file now; if changed → evict + refill (sync), else touch. **Not cached → no-op** (200, `status: not_cached`, confirmed) |
+| POST | `/api/refresh?path=<rel>` | force revalidation of a cached file now; changed → evict + refill via the normal pipeline (sync ≤ `sync_fill_max`, else async), returns immediately — `status: refreshed \| refreshing \| not_cached`; **not cached → no-op** (confirmed) |
 | POST | `/api/evict?path=<rel>` | force evict a single entry (useful post-sync for known-changed paths) |
 | POST | `/api/flush` | drop entire cache (maintenance/testing) |
 | GET | `/api/config` | dump effective runtime config (incl. compiled rules) |
 
-JSON responses; zerolog request log on admin router.
+JSON responses; zerolog request log on admin router. Admin ships **without auth in v1** (private-mirror-VLAN
+assumption); the example keeps `0.0.0.0` as chosen, and the README warns to bind `admin.listen` to
+loopback or a Unix socket on shared hosts.
 
 ### Serving path & h2c
 
@@ -246,6 +262,13 @@ JSON responses; zerolog request log on admin router.
 - Bypass/async-fill: `http.ServeContent` over the `*os.File` (Linux sendfile kicks in).
 - `os.Root` for traversal-proof reads — `..` and symlink escapes impossible by construction.
 - No routing; files + autoindex only. No negative caching of 404s (singleflight already prevents stat stampedes).
+- Unix socket: a stale socket file is unlinked before bind (a crash leaves one behind);
+  `server.unix_socket_mode` (default `0660`) is applied post-listen — nginx's user needs the socket's group.
+- Graceful shutdown: stop accepting, cancel async fills, drain active downloads up to
+  `http.shutdown_timeout` (default `30s`), then exit — `write_timeout: 0` would otherwise let `Shutdown`
+  hang forever on one slow download.
+- Config/rule changes are **restart-only in v1** (`restart: unless-stopped` is the rollout mechanism);
+  `/api/config` dumps the effective compiled state.
 - Cache is **memory-only, cold on restart** (confirmed; no warm-up persistence).
 
 ## Package structure (pragmatic DDD)
@@ -316,6 +339,7 @@ Flags override config; config overrides defaults. Unknown flags → error (pflag
 server:
   listen: unix:/run/cached/cached.sock    # or "127.0.0.1:8080"
   root: /srv/mirror
+  unix_socket_mode: "0660" # unix listen only; nginx's user must share the socket's group
 
 http:
   h2c: true
@@ -323,6 +347,7 @@ http:
   write_timeout: 0s        # large slow downloads: no hard write timeout
   idle_timeout: 120s
   max_header_bytes: 16KiB
+  shutdown_timeout: 30s   # graceful drain deadline for active downloads
 
 admin:
   listen: 0.0.0.0:9090     # hosts /api/* and /metrics; omit to disable admin+metrics
@@ -336,7 +361,9 @@ cache:
   sync_fill_max: 4MiB      # ≤ → sync fill; larger → async background fill (client gets BYPASS)
   revalidate_ttl: 0s       # 0s = re-stat every hit; e.g. "5s" batches staleness; per-rule override: rules[].revalidate
   reconcile_interval: 1m   # accounting drift check (recompute vs counters)
-  integrity_check: false   # opt-in: per-entry CRC32C, verified on the reconcile sweep
+  integrity_check: false   # opt-in: per-entry CRC32C, verified on the integrity sweep
+  integrity_interval: 10m   # integrity sweep cadence (only when integrity_check is on; hashing 40GiB on
+                            # the 1m reconcile sweep would burn seconds of CPU per minute)
   shards: 32
   window_ratio: 0.01       # W-TinyLFU window fraction
   protected_ratio: 0.80    # SLRU main: probation/protected split
@@ -454,7 +481,10 @@ All new (greenfield):
 - `config.example.yaml`
 - `deploy/nginx/mirror-unix.conf`, `deploy/nginx/mirror-tcp.conf`
 - `deploy/docker-compose.yml`
-- `README.md` (build, config incl. the three-layer memory scheme, run, nginx wiring quickstart)
+- `GLOSSARY.md`, `docs/adr/0001-wtinylfu-admission.md`, `docs/adr/0002-reserve-before-read-hard-cap.md`,
+  `docs/adr/0003-linear-first-match-wins-rules.md` (decision records from the design grill)
+- `README.md` (build, config incl. the three-layer memory scheme, run, nginx wiring quickstart, admin
+  exposure warning: bind `admin.listen` to loopback/Unix socket on shared hosts)
 
 ## Reuse (external)
 
@@ -477,9 +507,10 @@ All new (greenfield):
 - [ ] 4. `internal/infra/rules`: compile config rules → ordered matcher array (linear first-match-wins, confirmed); fail-fast validation (unknown aspect value, invalid regex/glob, malformed conditions); unit tests: every matcher kind (incl. `path_type` file/dir/any), AND-composed conditions, ordering/exception precedence, override defaults inheritance
 - [ ] 5. `internal/infra/fsorigin`: `os.Root`-backed `FileSource` (Open + Stat + ReadDir); traversal tests (`/../etc/passwd`, symlink escape)
 - [ ] 6. `internal/app`: fileserver use case (rules evaluation → lookup → revalidate (per-rule `revalidate`) → fill per mode (`cache.max_entry_size` + `sync_fill_max`, per-rule `fill` override; `cache: always` skips admission + entry-size cutoff but never the hard cap) | `cache: never` → bypass), singleflight coalescing, autoindex rendering (clean human HTML + nginx-compatible JSON) via synthetic cache entries; tests: staleness (mtime bump → refetch), async fill completes & coalesces, listing cached & revalidated on dir mtime, override semantics
-- [ ] 7. `internal/infra/httpapi`: main handler (ServeContent for hits, stream for bypass, `Cached-Status`, autoindex render on dirs per mode, 404 when off) + native-h2c server + admin listener (`/api/*`, `/healthz`, `/metrics` via VictoriaMetrics incl. `request_duration_seconds` histogram by decision) + graceful shutdown
+- [ ] 7. `internal/infra/httpapi`: main handler (ServeContent for hits, stream for bypass, `Cached-Status`, autoindex render on dirs per mode, 404 when off) + native-h2c server + admin listener (`/api/*`, `/healthz`, `/metrics` via VictoriaMetrics incl. `request_duration_seconds` histogram by decision) + graceful drain per `http.shutdown_timeout`
+  + unix socket unlink/mode lifecycle
 - [ ] 8. `internal/infra/config`: YAML (shape above) + size/duration parsers + rule validation; flag overrides (`--check-config`); `config.example.yaml`
-- [ ] 9. Integration tests (`httptest`): fixture repo tree — HIT/MISS/BYPASS/STALE sequence, Range requests, If-Modified-Since (304), HEAD, autoindex html/json/off (golden test: JSON output vs real nginx `autoindex_format json`), rules end-to-end (all aspects, `path_type` file/dir/any incl. listing rules, exception-by-ordering, `cache: always` + oversized file → BYPASS + warn counter), admin endpoints (refresh/evict/flush/entries/stats), concurrent singleflight (N goroutines → 1 read observed), 404, path traversal
+- [ ] 9. Integration tests (`httptest`): fixture repo tree — HIT/MISS/BYPASS/STALE sequence, Range requests, If-Modified-Since (304), HEAD, autoindex html/json/off (golden test: JSON output vs committed nginx-captured fixture — no nginx needed in CI), rules end-to-end (all aspects, `path_type` file/dir/any incl. listing rules, exception-by-ordering, `cache: always` + oversized file → BYPASS + warn counter), admin endpoints (refresh/evict/flush/entries/stats), concurrent singleflight (N goroutines → 1 read observed), 404, path traversal
 - [ ] 10. Deploy artifacts: both nginx configs, `docker-compose.yml`, README quickstart
 - [ ] 11. Verification pass (below)
 
@@ -489,9 +520,11 @@ All new (greenfield):
 - `go vet ./...`
 - `go test -bench` — hit-path target: ≤ 1 alloc/op (headers only); miss path dominated by disk read; rules matcher scan negligible
 - Soak: fixture repo with total size > cap; hammer with requests incl. multi-GiB entries (async fill path, `cache: always` rules); assert RSS plateaus ≤ cap + ~2 GiB under `GOMEMLIMIT=cap+2GiB`, no OOM, no drift/integrity alarms
-- E2E: run `cached --root fixtures/repo --listen 127.0.0.1:8080` → curl checks: repeat GET (second response `Cached-Status: HIT`), `Range: bytes=0-99`, `If-Modified-Since` → 304, directory GET → autoindex, rules behavior spot-checks, admin `GET /api/entries` + `GET /metrics` (latency histogram + drift + integrity metrics present), `POST /api/refresh` after touching a file (not-cached path → no-op); then wire nginx ≥1.29.4 over the Unix socket with `proxy_http_version 2` (fall back to 1.1 config on older nginx) and smoke-test end to end; `docker compose up` with the example file and confirm the container's memory limit is applied (`docker inspect`)
+- E2E: run `cached --root fixtures/repo --listen 127.0.0.1:8080` → curl checks: repeat GET (second response `Cached-Status: HIT`), `Range: bytes=0-99`, `If-Modified-Since` → 304, directory GET → autoindex, rules behavior spot-checks, admin `GET /api/entries` + `GET /metrics` (latency histogram + drift + integrity metrics present), `POST /api/refresh` after touching a file (`refreshed`; not-cached path → `not_cached` no-op); then wire nginx ≥1.29.4 over the Unix socket with `proxy_http_version 2` (fall back to 1.1 config on older nginx) and smoke-test end to end; `docker compose up` with the example file and confirm the container's memory limit is applied (`docker inspect`)
 - When the 24h dataset arrives: replay key statistics offline against the admission-weight modes (requests/bytes/hybrid) to confirm the default and tune `max_entry_size` / sketch width before prod sizing
 
-All open questions from prior review rounds are resolved and folded into the design above (linear rules
-evaluation, `revalidate`/`fill` overrides included, glob + AND + `path_type` matchers,
-`always`-vs-cap semantics, memory-accounting checks, corruption protection, mmap-slab evaluation).
+The post-approval grill round additionally settled: decision/freshness terminology (→ `GLOSSARY.md`),
+unix-socket lifecycle + mode, shutdown drain deadline, directory 301 + dotfile behavior, async-fill
+coalescing semantics, per-shard skew bound + gauges, integrity sweep cadence (`integrity_interval`),
+no-auth admin stance, refresh pipeline semantics, committed JSON golden fixture, restart-only config —
+the hard-to-reverse ones are recorded in `docs/adr/`.

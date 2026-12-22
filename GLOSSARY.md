@@ -1,0 +1,90 @@
+# cached
+
+An in-memory caching file server that fronts one fixed repository directory (apt/dnf mirrors) behind nginx.
+Its vocabulary covers serving decisions, freshness actions, cache structure, filling, and per-path policy.
+
+## Language
+
+### Serving decisions
+
+Values of the `Cached-Status` response header and the request-latency histogram labels.
+
+**HIT**:
+Served from cache without touching the origin.
+_Avoid_: "cache hit", "warm"
+
+**MISS**:
+Was uncached; this request filled it.
+_Avoid_: "cold", "first"
+
+**BYPASS**:
+Streamed from origin without being cached for this request (size cutoff, `cache: never` rule, async fill in flight, or hard-cap refusal).
+_Avoid_: "skip", "passthrough", "stream"
+
+**STALE**:
+Was cached; revalidation found the origin changed; this request re-filled and served fresh bytes.
+_Avoid_: "expired", "invalidated" — a STALE response never serves old content.
+
+### Freshness actions
+
+**Revalidate**:
+The per-hit origin check (size + mtime) that guards HITs against in-place repo updates.
+_Avoid_: "refresh" (that is the admin action), "check"
+
+**Refresh**:
+Admin-forced revalidation of one cached path: evict if changed, re-fill through the normal pipeline, return immediately.
+_Avoid_: "reload", "warm"
+
+**Reconcile**:
+The periodic self-audit sweep: accounting drift always; checksum verification when enabled.
+_Avoid_: "scrub", "gc"
+
+### Cache structure
+
+**Entry**:
+One cached origin file or listing: key, bytes, size, modtime, and access stats. Immutable after admission.
+_Avoid_: "object", "item", "blob"
+
+**Shard**:
+A fixed partition of the cache with its own lock, lists, and byte quota (the cap divided evenly).
+_Avoid_: "bucket", "region"
+
+**Window**:
+The small new-entries LRU that absorbs bursts before admission decides.
+_Avoid_: "front", "lobby"
+
+**Probation / Protected**:
+The two segments of the main space; a second hit promotes Probation → Protected. Eviction order: window tail, then Probation, then Protected.
+_Avoid_: "hot/cold", "tier1/tier2"
+
+**Sketch**:
+The approximate frequency table over all requested paths, rejected ones included; periodically halved so old popularity ages out.
+_Avoid_: "counter table", "bloom filter"
+
+**Reservation**:
+Bytes held against the cap before a fill reads, so concurrent fills can never overshoot the cap.
+_Avoid_: "allocation", "claim"
+
+**Listing**:
+A generated directory index (autoindex, html or json) stored as an entry and revalidated on the directory's mtime.
+_Avoid_: "autoindex entry", "index page" as if separate concepts — there is one concept.
+
+### Filling
+
+**Fill**:
+Loading an origin file into the cache. Sync fills make the request wait; async fills stream the request and load in the background.
+_Avoid_: "fetch", "prefetch"
+
+**Loader**:
+The background task of an async fill; concurrent requests for the same path stream independently and share at most one loader.
+_Avoid_: "worker", "job"
+
+### Policy
+
+**Rule**:
+An ordered config line: matchers (ANDed) plus aspect overrides; first match wins, no match → global defaults.
+_Avoid_: "location", "route"
+
+**Aspect**:
+One of the three rule overrides: `cache` (always | never), `revalidate` (interval | never), `fill` (sync | async).
+_Avoid_: "flag", "directive"
