@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
 
 // withDefaultPath points the probed default config path at a chosen
@@ -54,6 +57,11 @@ func wantDefaults() Config {
 			MaxSize:      1 << 30,
 			MaxEntrySize: 1 << 30,
 			Shards:       32,
+
+			WindowRatio:     memorycache.DefaultWindowRatio,
+			ProtectedRatio:  memorycache.DefaultProtectedRatio,
+			SketchWidthBits: memorycache.DefaultSketchWidthBits,
+			AdmissionWeight: domain.WeightHybrid,
 		},
 	}
 }
@@ -371,9 +379,9 @@ func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
 func TestLoadAcceptsUnshippedSections(t *testing.T) {
 	// admin, autoindex, and rules belong to later feature slices, and the
 	// cache section keeps tolerating keys owned by later cache slices
-	// (admission_weight is ticket 04's). Their keys must not break loading:
-	// the full key sets arrive with those slices, so existing operator
-	// files keep working as each one ships.
+	// (revalidate_ttl is ticket 05's, sync_fill_max ticket 06's). Their
+	// keys must not break loading: the full key sets arrive with those
+	// slices, so existing operator files keep working as each one ships.
 	path := writeConfig(t, `
 server:
   root: /srv/mirror
@@ -382,7 +390,8 @@ http:
 cache:
   max_size: 40GiB
   shards: 64
-  admission_weight: hybrid
+  revalidate_ttl: 5s
+  sync_fill_max: 8MiB
 admin:
   listen: 0.0.0.0:9090
 autoindex:
@@ -461,6 +470,55 @@ func TestLoadCacheDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadCacheRetentionKeys(t *testing.T) {
+	// The retention slice (ticket 04) owns these four keys: they parse
+	// with real semantics — defaults under them, honest errors against
+	// them (ADR-0001, the spec's YAML prototype).
+	path := writeConfig(t, `
+cache:
+  window_ratio: 0.02
+  protected_ratio: 0.75
+  sketch_width_bits: 20
+  admission_weight: bytes
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.WindowRatio != 0.02 {
+		t.Errorf("cache window ratio = %g, want 0.02", cfg.Cache.WindowRatio)
+	}
+	if cfg.Cache.ProtectedRatio != 0.75 {
+		t.Errorf("cache protected ratio = %g, want 0.75", cfg.Cache.ProtectedRatio)
+	}
+	if cfg.Cache.SketchWidthBits != 20 {
+		t.Errorf("cache sketch width bits = %d, want 20", cfg.Cache.SketchWidthBits)
+	}
+	if cfg.Cache.AdmissionWeight != domain.WeightBytes {
+		t.Errorf("cache admission weight = %q, want %q", cfg.Cache.AdmissionWeight, domain.WeightBytes)
+	}
+}
+
+func TestLoadCacheRetentionDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""), CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.WindowRatio != 0.01 {
+		t.Errorf("cache window ratio = %g, want the 0.01 default", cfg.Cache.WindowRatio)
+	}
+	if cfg.Cache.ProtectedRatio != 0.80 {
+		t.Errorf("cache protected ratio = %g, want the 0.80 default", cfg.Cache.ProtectedRatio)
+	}
+	if cfg.Cache.SketchWidthBits != 22 {
+		t.Errorf("cache sketch width bits = %d, want the 22 default", cfg.Cache.SketchWidthBits)
+	}
+	if cfg.Cache.AdmissionWeight != domain.WeightHybrid {
+		t.Errorf("cache admission weight = %q, want the %q default", cfg.Cache.AdmissionWeight, domain.WeightHybrid)
+	}
+}
+
 func TestLoadInvalidCacheValuesFailWithKeyNames(t *testing.T) {
 	tests := []struct {
 		body string
@@ -491,6 +549,40 @@ func TestLoadInvalidCacheValuesFailWithKeyNames(t *testing.T) {
 		{
 			"cache:\n  shards: 4097\n",
 			"cache.shards: invalid shard count \"4097\"",
+		},
+		{
+			// A window of nothing absorbs no bursts; a window of
+			// everything is a plain LRU — neither is W-TinyLFU.
+			"cache:\n  window_ratio: 0\n",
+			`cache.window_ratio: invalid ratio "0"`,
+		},
+		{
+			"cache:\n  window_ratio: 1\n",
+			`cache.window_ratio: invalid ratio "1"`,
+		},
+		{
+			"cache:\n  window_ratio: plenty\n",
+			`cache.window_ratio: invalid ratio "plenty"`,
+		},
+		{
+			"cache:\n  protected_ratio: -0.5\n",
+			`cache.protected_ratio: invalid ratio "-0.5"`,
+		},
+		{
+			"cache:\n  protected_ratio: 1.5\n",
+			`cache.protected_ratio: invalid ratio "1.5"`,
+		},
+		{
+			"cache:\n  sketch_width_bits: 3\n",
+			`cache.sketch_width_bits: invalid width "3"`,
+		},
+		{
+			"cache:\n  sketch_width_bits: 31\n",
+			`cache.sketch_width_bits: invalid width "31"`,
+		},
+		{
+			"cache:\n  admission_weight: tonnes\n",
+			`cache.admission_weight: invalid weight "tonnes"`,
 		},
 	}
 	for _, tt := range tests {

@@ -31,9 +31,12 @@ log:
   level: info                   # debug | info | warn | error
   format: json                  # console for interactive use
 
-# The in-memory cache (ticket 03): repeat downloads are answered from
-# RAM with Cached-Status: HIT, under a hard byte cap that no file size
-# and no concurrency can exceed.
+# The in-memory cache: repeat downloads are answered from RAM with
+# Cached-Status: HIT, under a hard byte cap that no file size and no
+# concurrency can exceed. Retention is W-TinyLFU (ADR-0001): a small
+# window absorbs bursts, a segmented main space keeps proven entries,
+# and a frequency sketch with aging decides admission so the one-hit
+# tail streams instead of polluting the cache.
 cache:
   max_size: 1GiB                # HARD CAP on accounted+reserved bytes; never overridable.
                                 # 1GiB is the testing default; production raises it
@@ -41,9 +44,20 @@ cache:
   max_entry_size: 1GiB          # admission cutoff: larger origin files stream (BYPASS)
                                 # and are never stored
   shards: 32                    # fixed partition count; per-shard quota = max_size/shards
-  # Later cache slices add their own keys here (retention, fill modes,
-  # freshness, sweeps). Those keys are accepted but inactive until their
-  # slices ship.
+  window_ratio: 0.01             # W-TinyLFU window fraction of each shard's quota: the
+                                # burst absorber all new entries land in
+  protected_ratio: 0.80          # main-space split: probation gets the rest; a second
+                                # hit promotes probation -> protected
+  sketch_width_bits: 22         # cache-wide frequency sketch: 4 rows x 2^22 4-bit
+                                # counters (~16MiB total, shared across shards);
+                                # periodically halved so old popularity ages out
+  admission_weight: hybrid      # sketch increment per access: requests | bytes | hybrid.
+                                # hybrid = 1 + log2(size/64KiB): hot large entries rank
+                                # above their request count (default, pending production
+                                # data); bytes ranks purely by traffic
+  # Later cache slices add their own keys here (fill modes, freshness,
+  # sweeps). Those keys are accepted but inactive until their slices
+  # ship.
 
 # Later feature slices add their own sections to this schema (admin,
 # autoindex, rules). Keys for those sections are already accepted in this
