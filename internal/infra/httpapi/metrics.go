@@ -91,22 +91,24 @@ type Metrics struct {
 	// Scrape-time (refresh): counters Set from the snapshot — the
 	// exposition type stays counter while the values stay the cache's
 	// own atomics.
-	responses    map[domain.Decision]*metrics.Counter
-	bytesCache   *metrics.Counter
-	bytesDisk    *metrics.Counter
-	evictions    *metrics.Counter
-	fills        map[domain.FillMode]*metrics.Counter
-	ruleDecision map[domain.RuleDecisionKind]*metrics.Counter
+	responses       map[domain.Decision]*metrics.Counter
+	bytesCache      *metrics.Counter
+	bytesDisk       *metrics.Counter
+	evictions       *metrics.Counter
+	fills           map[domain.FillMode]*metrics.Counter
+	ruleDecision    map[domain.RuleDecisionKind]*metrics.Counter
+	reconcileDrift  *metrics.Counter // ticket 10: shards found drifted
+	integrityFailed *metrics.Counter // ticket 10: corrupted entries evicted
 
 	// snap is the snapshot the scrape-time gauges read.
 	snap atomic.Pointer[metricSnapshot]
 }
 
-// NewMetrics registers every series cached exposes, pre-creating the
-// ticket-10 sweep counters at zero so scrapes stay stable across that
-// slice's arrival (their increments are ticket 10's; the names are
-// the seam). Per-shard gauges are one pair per configured shard,
-// bounded by cache.shards.
+// NewMetrics registers every series cached exposes — the decision,
+// byte, fill, rule-decision, and accounting aggregates refreshed from
+// one snapshot per scrape, plus ticket 10's sweep counters (drift and
+// opt-in integrity failures) refreshing the same way. Per-shard
+// gauges are one pair per configured shard, bounded by cache.shards.
 func NewMetrics(cache *memorycache.Cache) *Metrics {
 	m := &Metrics{
 		cache:        cache,
@@ -151,10 +153,11 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 	}
 
 	// Ticket 10's sweep metrics (accounting drift, opt-in integrity
-	// failures), pre-registered at zero so scrapes stay stable until
-	// that slice starts incrementing them.
-	m.set.NewCounter("cached_reconcile_drift_total")
-	m.set.NewCounter("cached_integrity_failures_total")
+	// failures), pre-registered at zero since ticket 09 so scrapes
+	// stay stable; since ticket 10 they refresh from the same snapshot
+	// as every other scrape-time series.
+	m.reconcileDrift = m.set.NewCounter("cached_reconcile_drift_total")
+	m.integrityFailed = m.set.NewCounter("cached_integrity_failures_total")
 
 	return m
 }
@@ -222,6 +225,11 @@ func (m *Metrics) refresh() {
 	m.ruleDecision[domain.RuleForcedAdmission].Set(uint64(st.RuleForcedAdmissions))
 	m.ruleDecision[domain.RuleForcedFill].Set(uint64(st.RuleForcedFills))
 	m.ruleDecision[domain.RuleAlwaysCapRefusal].Set(uint64(st.RuleAlwaysCapRefusals))
+
+	// The sweeps' findings, from the same snapshot as everything
+	// else — the cache's atomics stay the single source of truth.
+	m.reconcileDrift.Set(uint64(st.ReconcileDrifts))
+	m.integrityFailed.Set(uint64(st.IntegrityFailures))
 }
 
 // WriteExposition refreshes the scrape-time series from one snapshot
