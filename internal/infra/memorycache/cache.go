@@ -41,11 +41,24 @@ type Options struct {
 	ProtectedRatio  float64
 	SketchWidthBits int
 	AdmissionWeight domain.AdmissionWeight
+
+	// IntegrityCheck turns on the opt-in integrity mode (ticket 10):
+	// every stored entry carries a CRC32C checksum of its value bytes
+	// computed at admission, and the VerifyIntegrity sweep re-checks
+	// those checksums on its own cadence, evicting corrupted entries.
+	// Off by design: the mode costs a hash per fill, and verification
+	// hashes the whole cache on its cadence.
+	IntegrityCheck bool
 }
 
 // Cache is a sharded, hard-capped domain.Cache.
 type Cache struct {
 	shards []*shard
+
+	// integrity reports whether the opt-in integrity mode is on: the
+	// shards compute admission checksums and VerifyIntegrity verifies
+	// them. Fixed at construction, read-only afterwards.
+	integrity bool
 
 	// Serving counters (decisions, bytes delivered, fills by mode, and
 	// the rule-forced decisions of ticket 07) for the later admin/metrics
@@ -58,10 +71,19 @@ type Cache struct {
 	ruleForcedAdmissions atomic.Int64
 	ruleForcedFills      atomic.Int64
 	ruleCapRefusals      atomic.Int64
+
+	// Sweep findings (ticket 10), one per drifted shard the reconcile
+	// sweep reports and one per corrupted entry the integrity sweep
+	// evicts; surfaced through Stats for the metrics slice.
+	reconcileDrifts   atomic.Int64
+	integrityFailures atomic.Int64
 }
 
 // compile-time interface check.
 var _ domain.Cache = (*Cache)(nil)
+
+// The self-audit seam (ticket 10): the sweeps the runtime schedules.
+var _ domain.Auditor = (*Cache)(nil)
 
 // New builds a cache of the configured shards under a hard cap. Each
 // shard owns a Cap/Shards byte quota and its own W-TinyLFU retention
@@ -79,10 +101,10 @@ func New(opts Options) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Cache{shards: make([]*shard, opts.Shards)}
+	c := &Cache{shards: make([]*shard, opts.Shards), integrity: opts.IntegrityCheck}
 	quota := opts.Cap / int64(opts.Shards)
 	for i := range c.shards {
-		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro))
+		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro), opts.IntegrityCheck)
 	}
 	return c, nil
 }
@@ -248,6 +270,9 @@ func (c *Cache) Stats() domain.Stats {
 		RuleForcedAdmissions:  c.ruleForcedAdmissions.Load(),
 		RuleForcedFills:       c.ruleForcedFills.Load(),
 		RuleAlwaysCapRefusals: c.ruleCapRefusals.Load(),
+
+		ReconcileDrifts:   c.reconcileDrifts.Load(),
+		IntegrityFailures: c.integrityFailures.Load(),
 	}
 	for _, s := range c.shards {
 		s.mu.Lock()

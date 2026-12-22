@@ -5,12 +5,12 @@
 // so a malformed file aborts startup instead of silently deploying.
 //
 // The cache section is typed by the cache-core slice (ticket 03); keys
-// inside it that belong to later cache slices (sweeps) are captured and
-// ignored until those slices ship, and the admin section (ticket 09)
-// holds the same contract for its future keys. Every planned section —
-// server, http, log, cache, autoindex, admin, rules — is typed; unknown
-// keys outside those forward-compat maps abort startup with the
-// offending key named.
+// inside it that belong to later cache slices are captured and ignored
+// until those slices ship (the sweep keys were typed by ticket 10), and
+// the admin section holds the same contract for its future keys. Every
+// planned section — server, http, log, cache, autoindex, admin, rules —
+// is typed; unknown keys outside those forward-compat maps abort startup
+// with the offending key named.
 package config
 
 import (
@@ -67,6 +67,22 @@ const (
 	// a positive window batches the stats for very high QPS at the cost
 	// of bounded staleness (the freshness slice, ticket 05).
 	DefaultCacheRevalidateTTL time.Duration = 0
+
+	// DefaultCacheReconcileInterval is the accounting-drift sweep's
+	// cadence (ticket 10): the reconcile sweep recomputes each shard's
+	// stored bytes against the accounting counters. An explicit zero in
+	// the file disables the sweep.
+	DefaultCacheReconcileInterval = time.Minute
+	// DefaultCacheIntegrityCheck is the opt-in integrity mode's default
+	// (ticket 10): off — per-entry checksums are computed at admission
+	// and verified only when an operator turns the mode on.
+	DefaultCacheIntegrityCheck = false
+	// DefaultCacheIntegrityInterval is the checksum verification
+	// sweep's cadence — deliberately slower than the reconcile sweep:
+	// hashing the whole cache every minute would burn CPU. An explicit
+	// zero disables the verification sweep (the mode still computes
+	// checksums).
+	DefaultCacheIntegrityInterval = 10 * time.Minute
 
 	// DefaultAutoindexMode is the autoindex default: html keeps the
 	// listings a mirror converting from nginx `autoindex on` had
@@ -156,8 +172,9 @@ type Admin struct {
 // Cache mirrors the YAML `cache` section: the hard cap, the admission
 // cutoff, the sync-fill cutoff (ticket 06), the shard count (ticket
 // 03), the retention knobs of the W-TinyLFU policy (ticket 04,
-// ADR-0001), and the freshness window (ticket 05). Later cache keys
-// (sweeps) extend this struct with their slices.
+// ADR-0001), the freshness window (ticket 05), and the self-audit
+// sweeps (ticket 10). Later cache keys extend this struct with their
+// slices.
 type Cache struct {
 	// MaxSize is the hard memory cap in accounted+reserved bytes,
 	// resolved from --cache-size / cache.max_size. Never overridable by
@@ -197,6 +214,25 @@ type Cache struct {
 	// stat. Zero (the default) revalidates every hit; a positive
 	// window batches the stats at the cost of bounded staleness.
 	RevalidateTTL time.Duration
+
+	// ReconcileInterval is the reconcile sweep's cadence (ticket 10,
+	// GLOSSARY: Reconcile): recompute each shard's accounted bytes
+	// from the entries actually stored and report every disagreement
+	// with the accounting counters. Zero disables the sweep.
+	ReconcileInterval time.Duration
+
+	// IntegrityCheck turns on the opt-in integrity mode (ticket 10):
+	// entries carry a CRC32C checksum of their value bytes computed at
+	// admission, verified on the IntegrityInterval cadence. Off (the
+	// default) by design: the checksums cost a hash per fill and the
+	// verification a hash per stored byte on its cadence.
+	IntegrityCheck bool
+
+	// IntegrityInterval is the checksum verification sweep's cadence,
+	// deliberately slower than ReconcileInterval: hashing the whole
+	// cache every minute would burn CPU. Zero disables the
+	// verification sweep. Meaningful only with IntegrityCheck.
+	IntegrityInterval time.Duration
 }
 
 // Autoindex mirrors the YAML `autoindex` section (ticket 08): the
@@ -347,8 +383,15 @@ type cacheFile struct {
 	SketchWidthBits scalar `yaml:"sketch_width_bits"`
 	AdmissionWeight string `yaml:"admission_weight"`
 
-	// Later holds every unrecognized cache key (sweeps, ...),
-	// raw and unused for now.
+	// Self-audit sweeps (ticket 10): the reconcile cadence, the opt-in
+	// integrity mode, and the verification cadence. IntegrityCheck is
+	// a pointer so an explicit false is honored like http.h2c's.
+	ReconcileInterval scalar `yaml:"reconcile_interval"`
+	IntegrityCheck    *bool  `yaml:"integrity_check"`
+	IntegrityInterval scalar `yaml:"integrity_interval"`
+
+	// Later holds every unrecognized cache key, raw and unused until
+	// its slice types it.
 	Later map[string]any `yaml:",inline"`
 }
 
@@ -484,6 +527,10 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		SketchWidthBits: memorycache.DefaultSketchWidthBits,
 		AdmissionWeight: domain.WeightHybrid,
 		RevalidateTTL:   DefaultCacheRevalidateTTL,
+
+		ReconcileInterval: DefaultCacheReconcileInterval,
+		IntegrityCheck:    DefaultCacheIntegrityCheck,
+		IntegrityInterval: DefaultCacheIntegrityInterval,
 	}
 	if file.Cache.MaxSize != "" {
 		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
@@ -548,6 +595,15 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		}
 	}
 	if err := applyDuration("cache.revalidate_ttl", file.Cache.RevalidateTTL, &cfg.Cache.RevalidateTTL); err != nil {
+		return nil, err
+	}
+	if file.Cache.IntegrityCheck != nil { // absent keeps the default; explicit false is honored
+		cfg.Cache.IntegrityCheck = *file.Cache.IntegrityCheck
+	}
+	if err := applyDuration("cache.reconcile_interval", file.Cache.ReconcileInterval, &cfg.Cache.ReconcileInterval); err != nil {
+		return nil, err
+	}
+	if err := applyDuration("cache.integrity_interval", file.Cache.IntegrityInterval, &cfg.Cache.IntegrityInterval); err != nil {
 		return nil, err
 	}
 	if cli.CacheSize != "" { // the flag wins over the file and the default

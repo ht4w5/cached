@@ -1,6 +1,7 @@
 package memorycache
 
 import (
+	"hash/crc32"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,14 +19,20 @@ type shard struct {
 	policy  domain.Policy
 	acc     account
 
+	// integrity reports whether admission checksums are computed
+	// (ticket 10's opt-in mode): commit stamps each entry's CRC32C
+	// when it is on. Fixed at construction, read-only afterwards.
+	integrity bool
+
 	evictions atomic.Int64
 }
 
-func newShard(quota int64, policy domain.Policy) *shard {
+func newShard(quota int64, policy domain.Policy, integrity bool) *shard {
 	return &shard{
-		entries: make(map[string]*domain.Entry),
-		policy:  policy,
-		acc:     account{quota: quota},
+		entries:   make(map[string]*domain.Entry),
+		policy:    policy,
+		acc:       account{quota: quota},
+		integrity: integrity,
 	}
 }
 
@@ -108,6 +115,12 @@ func (s *shard) commit(key string, value []byte, st domain.FileStat, need int64)
 		Size:    st.Size,
 		ModTime: st.ModTime,
 		ETag:    domain.ETag(st.ModTime, st.Size),
+	}
+	if s.integrity {
+		// Admission is the one moment the entry's identity and content
+		// are established together: stamp the checksum the integrity
+		// sweep will re-verify on its cadence (ticket 10).
+		e.Checksum = crc32.Checksum(value, crc32cTable)
 	}
 	// Admission is a validation: the bytes were just read from a file
 	// whose stat reported exactly this size and mtime, so the freshness

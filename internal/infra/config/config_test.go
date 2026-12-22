@@ -64,6 +64,10 @@ func wantDefaults() Config {
 			SketchWidthBits: memorycache.DefaultSketchWidthBits,
 			AdmissionWeight: domain.WeightHybrid,
 			RevalidateTTL:   0, // 0s: every hit revalidates against the origin
+
+			ReconcileInterval: time.Minute,
+			IntegrityCheck:    false,
+			IntegrityInterval: 10 * time.Minute,
 		},
 	}
 }
@@ -394,10 +398,10 @@ func TestLoadInvalidLogLevelFlagFails(t *testing.T) {
 
 func TestLoadAcceptsUnshippedSections(t *testing.T) {
 	// Every section of the planned schema loads together: autoindex is
-	// typed since ticket 08 and admin.listen since ticket 09, while the
-	// cache and admin sections keep tolerating keys owned by later
-	// slices of their own (sweeps; admin's other future keys stay
-	// inert), so operator files keep working as each slice ships.
+	// typed since ticket 08, admin.listen since ticket 09, and the
+	// sweep keys since ticket 10, while the cache and admin sections
+	// keep tolerating keys owned by still later slices of their own,
+	// so operator files keep working as each slice ships.
 	path := writeConfig(t, `
 server:
   root: /srv/mirror
@@ -509,6 +513,82 @@ func TestLoadCacheRevalidateTTL(t *testing.T) {
 	}
 	if cfg.Cache.RevalidateTTL != 5*time.Second {
 		t.Errorf("cache revalidate ttl = %v, want the file's 5s", cfg.Cache.RevalidateTTL)
+	}
+}
+
+func TestLoadCacheSweepKeys(t *testing.T) {
+	// The self-audit slice (ticket 10) owns these three keys: the
+	// reconcile drift cadence, the opt-in integrity mode, and the
+	// (deliberately slower) checksum verification cadence. They were
+	// previously tolerated into the cache section's forward-compat map,
+	// parsed but ignored; now they parse with real semantics.
+	path := writeConfig(t, `
+cache:
+  reconcile_interval: 30s
+  integrity_check: true
+  integrity_interval: 2m
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.ReconcileInterval != 30*time.Second {
+		t.Errorf("cache reconcile interval = %v, want the file's 30s", cfg.Cache.ReconcileInterval)
+	}
+	if !cfg.Cache.IntegrityCheck {
+		t.Error("cache integrity check = false, want the file's true")
+	}
+	if cfg.Cache.IntegrityInterval != 2*time.Minute {
+		t.Errorf("cache integrity interval = %v, want the file's 2m", cfg.Cache.IntegrityInterval)
+	}
+}
+
+func TestLoadCacheSweepDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, ""), CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.ReconcileInterval != time.Minute {
+		t.Errorf("cache reconcile interval = %v, want the 1m default", cfg.Cache.ReconcileInterval)
+	}
+	if cfg.Cache.IntegrityCheck {
+		t.Error("cache integrity check = true, want the default off (opt-in)")
+	}
+	if cfg.Cache.IntegrityInterval != 10*time.Minute {
+		t.Errorf("cache integrity interval = %v, want the 10m default (slower than the reconcile sweep)",
+			cfg.Cache.IntegrityInterval)
+	}
+}
+
+func TestLoadExplicitIntegrityCheckFalseIsHonored(t *testing.T) {
+	// An explicit false is a value, not an absence: the key parses and
+	// leaves the mode off (the same contract http.h2c has).
+	path := writeConfig(t, "cache:\n  integrity_check: false\n")
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.IntegrityCheck {
+		t.Error("cache integrity check = true, want the explicit false")
+	}
+}
+
+func TestLoadInvalidSweepValuesFailWithKeyNames(t *testing.T) {
+	for _, tt := range []struct{ name, body, wantIn string }{
+		{"garbage reconcile interval", "cache:\n  reconcile_interval: nonsense\n", "cache.reconcile_interval"},
+		{"negative reconcile interval", "cache:\n  reconcile_interval: -5s\n", "cache.reconcile_interval"},
+		{"garbage integrity interval", "cache:\n  integrity_interval: whenever\n", "cache.integrity_interval"},
+		{"negative integrity interval", "cache:\n  integrity_interval: -1m\n", "cache.integrity_interval"},
+	} {
+		_, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatalf("%s: Load succeeded, want error", tt.name)
+		}
+		if !strings.Contains(err.Error(), tt.wantIn) {
+			t.Errorf("%s: error = %q, want mentioning %q", tt.name, err, tt.wantIn)
+		}
 	}
 }
 

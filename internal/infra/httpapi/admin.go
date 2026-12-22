@@ -478,6 +478,13 @@ type cacheJSON struct {
 	SketchWidthBits int     `json:"sketch_width_bits"`
 	AdmissionWeight string  `json:"admission_weight"`
 	RevalidateTTL   string  `json:"revalidate_ttl"`
+
+	// Self-audit sweeps (ticket 10): durations as Go duration text,
+	// with the same zero semantics as the config keys (0s = the sweep
+	// is disabled).
+	ReconcileInterval string `json:"reconcile_interval"`
+	IntegrityCheck    bool   `json:"integrity_check"`
+	IntegrityInterval string `json:"integrity_interval"`
 }
 
 type logJSON struct {
@@ -537,6 +544,10 @@ func (a *Admin) configDump() configJSON {
 			SketchWidthBits: cfg.Cache.SketchWidthBits,
 			AdmissionWeight: string(cfg.Cache.AdmissionWeight),
 			RevalidateTTL:   cfg.Cache.RevalidateTTL.String(),
+
+			ReconcileInterval: cfg.Cache.ReconcileInterval.String(),
+			IntegrityCheck:    cfg.Cache.IntegrityCheck,
+			IntegrityInterval: cfg.Cache.IntegrityInterval.String(),
 		},
 		Log: logJSON{
 			Level:  cfg.Log.Level,

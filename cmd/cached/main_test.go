@@ -592,3 +592,56 @@ func TestAdminListenerServesHealthzAndMetrics(t *testing.T) {
 		t.Errorf("child stderr missing the admin listening log: %q", stderr.String())
 	}
 }
+
+func TestSweepsStartWithTheServerAndStopOnShutdown(t *testing.T) {
+	// The self-audit sweeps ride the process lifecycle (ticket 10):
+	// started from the config file's cache keys alongside the servers,
+	// logged with their cadences, and stopped cleanly on shutdown —
+	// the stop must not hang the exit.
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+	path := writeMainConfig(t, `
+server:
+  listen: unix:`+sock+`
+  root: `+repo+`
+cache:
+  reconcile_interval: 40ms
+  integrity_check: true
+  integrity_interval: 40ms
+`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-c", path}, &stdout, &stderr)
+	}()
+
+	client := unixSocketClient(sock)
+	waitForServer(t, client, "http://cached/file.txt")
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel (sweep stop hung the shutdown?)")
+	}
+
+	logs := stderr.String()
+	for _, want := range []string{
+		`"message":"reconcile sweep started"`,
+		`"message":"integrity sweep started"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("stderr missing %s: %q", want, logs)
+		}
+	}
+	// The integrity mode really reached the cache through the config:
+	// the sweep start log carries the cadence the file configured.
+	if !strings.Contains(logs, `"interval":40`) {
+		t.Errorf("sweep start logs missing the configured 40ms cadence: %q", logs)
+	}
+}
