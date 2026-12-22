@@ -473,6 +473,201 @@ func TestDownloadSemanticsSurviveTheCache(t *testing.T) {
 	}
 }
 
+func TestOversizedFileStreamsBypassAndIsNeverStored(t *testing.T) {
+	// cache.max_entry_size is the admission cutoff: files above it
+	// stream (BYPASS) on every request and never occupy cache bytes.
+	srv, src, cache := newCachedServer(t, cacheOptions{
+		cap:          1 << 20,
+		maxEntrySize: 10, // every fixture file is larger
+		shards:       32,
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, err := srv.Client().Get(srv.URL + "/file.txt")
+		if err != nil {
+			t.Fatalf("GET %d: %v", i+1, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+			t.Errorf("GET %d Cached-Status = %q, want BYPASS", i+1, got)
+		}
+		if string(body) != fileContent() {
+			t.Errorf("GET %d body differs from the origin bytes", i+1)
+		}
+	}
+
+	if got := src.opens.Load(); got != 2 {
+		t.Errorf("origin opens = %d, want 2 (every bypass reads the origin)", got)
+	}
+	st := cache.Stats()
+	if st.Entries != 0 || st.AccountedBytes != 0 {
+		t.Errorf("cache holds entries=%d accounted=%d, want nothing stored", st.Entries, st.AccountedBytes)
+	}
+	if st.Bypasses != 2 {
+		t.Errorf("bypasses = %d, want 2", st.Bypasses)
+	}
+	if st.BytesServedFromDisk != 2*fileSize {
+		t.Errorf("bytes served from disk = %d, want %d", st.BytesServedFromDisk, 2*fileSize)
+	}
+}
+
+// flakySource wraps a FileSource and serves one scripted origin file
+// whose read fails partway, staging a fill failure through the HTTP
+// seam.
+type flakySource struct {
+	domain.FileSource
+	name    string
+	content []byte
+	failAt  int
+}
+
+func (s *flakySource) Open(name string) (domain.File, error) {
+	if name == s.name {
+		return &failingFile{content: s.content, failAt: s.failAt}, nil
+	}
+	return s.FileSource.Open(name)
+}
+
+// failingFile reads fine until failAt, then errors — the origin read
+// dies mid-fill. The first Seek marks the file recovered: the re-read
+// that streams the fallback response succeeds, as a real handle would
+// after the failed fill pass.
+type failingFile struct {
+	content   []byte
+	failAt    int
+	off       int
+	recovered bool
+}
+
+func (f *failingFile) Stat() (domain.FileStat, error) {
+	return domain.FileStat{Size: int64(len(f.content)), ModTime: fileModTime()}, nil
+}
+
+func (f *failingFile) Read(p []byte) (int, error) {
+	if !f.recovered {
+		if f.off+len(p) > f.failAt {
+			p = p[:f.failAt-f.off]
+		}
+		if f.off >= f.failAt {
+			return 0, io.ErrClosedPipe
+		}
+	}
+	if f.off >= len(f.content) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.content[f.off:])
+	f.off += n
+	return n, nil
+}
+
+func (f *failingFile) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+		f.off = int(offset)
+	case io.SeekCurrent:
+		f.off += int(offset)
+	case io.SeekEnd:
+		f.off = len(f.content) + int(offset)
+	}
+	f.recovered = true
+	return int64(f.off), nil
+}
+
+func (f *failingFile) Close() error { return nil }
+
+func TestFailedFillStillServesOriginBytes(t *testing.T) {
+	// A fill whose origin read fails must not 500 and must not poison
+	// the path: the client still gets the origin bytes (streamed,\t// BYPASS), and nothing is stored.
+	origin, err := fsorigin.New(newFixtureRepo(t))
+	if err != nil {
+		t.Fatalf("fsorigin.New: %v", err)
+	}
+	t.Cleanup(func() { origin.Close() })
+	src := &flakySource{FileSource: origin, name: "file.txt", content: []byte(fileContent()), failAt: 400}
+	cache, err := memorycache.New(memorycache.Options{Cap: 1 << 20, Shards: 32})
+	if err != nil {
+		t.Fatalf("memorycache.New: %v", err)
+	}
+	srv := httptest.NewServer(NewHandler(app.NewFileServer(src, cache, 1<<30)))
+	t.Cleanup(srv.Close)
+
+	resp, err := srv.Client().Get(srv.URL + "/file.txt")
+	if err != nil {
+		t.Fatalf("GET after a failed fill: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d (the failure falls back to streaming)", resp.StatusCode, http.StatusOK)
+	}
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+		t.Errorf("Cached-Status = %q, want BYPASS", got)
+	}
+	if string(body) != fileContent() {
+		t.Error("body differs from the origin bytes")
+	}
+	st := cache.Stats()
+	if st.Entries != 0 || st.ReservedBytes != 0 {
+		t.Errorf("cache after a failed fill: entries=%d reserved=%d, want 0/0", st.Entries, st.ReservedBytes)
+	}
+}
+
+func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
+	// A cap smaller than the fixture tree: every response must still
+	// carry the right bytes, the cap is never exceeded, and pressure
+	// evicts (a re-request of the first file is a MISS again, not a
+	// stale HIT).
+	//
+	// Deterministic sizing (single shard, sequential requests):
+	// file.txt accounts for 8+1000+256 = 1264, file.bin for 8+14+256 =
+	// 278; a cap of 1542 holds exactly those two.
+	srv, _, cache := newCachedServer(t, cacheOptions{
+		cap:          1542,
+		maxEntrySize: 1 << 30,
+		shards:       1,
+	})
+
+	gets := []struct {
+		path, wantBody string
+	}{
+		{"/file.txt", fileContent()},
+		{"/file.bin", "\x00binary\x1fcontent"},
+		{"/sub/nested.txt", "nested content"},
+		{"/file.txt", fileContent()}, // was evicted: MISS again
+	}
+	for i, g := range gets {
+		resp, err := srv.Client().Get(srv.URL + g.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", g.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", g.path, resp.StatusCode)
+		}
+		if string(body) != g.wantBody {
+			t.Errorf("GET %s: body = %q, want the origin bytes", g.path, body)
+		}
+		wantStatus := "MISS"
+		if i == 3 {
+			// file.txt was evicted under pressure, so the re-request
+			// refills rather than serving a HIT.
+			if got := resp.Header.Get("Cached-Status"); got != wantStatus {
+				t.Errorf("re-GET /file.txt Cached-Status = %q, want %q (evicted under pressure)", got, wantStatus)
+			}
+		}
+	}
+
+	st := cache.Stats()
+	if st.AccountedBytes > 1542 {
+		t.Errorf("accounted bytes = %d exceeds the cap 1542", st.AccountedBytes)
+	}
+	if st.Evictions < 1 {
+		t.Error("evictions = 0, want at least one entry evicted under pressure")
+	}
+}
+
 func TestNonGetHeadMethodsAreNotAllowed(t *testing.T) {
 	srv := newTestServer(t)
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/file.txt", strings.NewReader("x"))
