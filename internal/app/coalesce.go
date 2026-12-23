@@ -75,8 +75,9 @@ func (c *coalescer) stop() {
 // is then served from RAM. Concurrent sync misses for the same key
 // coalesce — the singleflight leader performs the one origin read, and
 // every waiter receives the shared entry, each stamped with its own
-// caller's decision (MISS for a cold path, STALE after a revalidation
-// mismatch — the decision describes the request, not the fill). A
+// caller's decision (MISS for an uncached path, STALE after a
+// revalidation mismatch — the decision describes the request, not the
+// fill). A
 // fill that produced no entry (hard-cap refusal, the file grew
 // mid-read, a failed origin read) falls back to streaming each caller
 // its own origin copy (BYPASS): waiters never share a streaming

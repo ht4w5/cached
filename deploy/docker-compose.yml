@@ -54,7 +54,8 @@ services:
 
     # v1 has no config hot reload: config and rule changes roll out by
     # restarting the container (`docker compose restart cached`); the
-    # cache is memory-only, so it comes back cold — accepted by design.
+    # cache is memory-only, so a restart empties it (no warm-up
+    # persistence) and it re-fills from origin — accepted by design.
     # unless-stopped also brings the service back after host reboots
     # and crashes.
     restart: unless-stopped

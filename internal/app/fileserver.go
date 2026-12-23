@@ -138,7 +138,7 @@ func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, sync
 // Revalidate) under the matched rule's `revalidate:` window: a cheap
 // stat of the origin compares size and mtime — a match serves from RAM
 // without an origin read (HIT); a mismatch means the repo mutated the
-// file in place, so the immutable entry is invalidated, the path
+// file in place, so the immutable entry is evicted, the path
 // refilled through the normal fill pipeline, and the request answered
 // with the fresh bytes — STALE when the refill served from RAM, BYPASS
 // when it streamed (an async fill in flight; GLOSSARY: BYPASS). A miss
@@ -188,7 +188,7 @@ func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (Serv
 	if aspects.Cache == domain.CacheNever {
 		// Unreachable while config is restart-only — a never path
 		// never stores, and a restart clears the cache — but it keeps
-		// `cache: never` total: the stale entry is invalidated and the
+		// `cache: never` total: the stale entry is evicted and the
 		// path streams like every never decision.
 		s.cache.Evict(name)
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
@@ -209,7 +209,7 @@ func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (Serv
 		return fromEntry(entry, domain.DecisionHit), nil
 	}
 	// The origin changed under the entry: entries are immutable
-	// after admission, so invalidate the old one and refill a NEW
+	// after admission, so evict the old one and refill a NEW
 	// entry, answering with fresh bytes as STALE (a RAM refill) or
 	// BYPASS (a streamed async refill).
 	s.cache.Evict(name)
@@ -287,7 +287,7 @@ func (s *FileServer) planFill(aspects domain.Aspects, size int64) fillPlan {
 // follows the `fill:` aspect or the sync-fill cutoff — at or below it
 // the cache fills synchronously under the reserve-before-read protocol
 // and the response serves from RAM with the caller's decision (MISS for
-// a cold path, STALE after a revalidation mismatch); above it the
+// an uncached path, STALE after a revalidation mismatch); above it the
 // request streams immediately (BYPASS, an async fill in flight) while
 // one background loader fills the entry (GLOSSARY: Fill, Loader). A
 // sync fill that was not stored or failed falls back to streaming, so

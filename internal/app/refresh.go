@@ -31,7 +31,7 @@ const (
 	// background (async territory); the caller did not wait.
 	RefreshRefreshing RefreshStatus = "refreshing"
 	// RefreshNotCached: the path is not cached — or no longer is:
-	// never by policy, refused by the hard cap, or invalidated because
+	// never by policy, refused by the hard cap, or evicted because
 	// the origin lost the file. Never a fill on its own.
 	RefreshNotCached RefreshStatus = "not_cached"
 )
@@ -45,13 +45,13 @@ const (
 //   - the origin's stat decides: an unchanged entry is confirmed (its
 //     revalidation window re-arms) — refreshed with no re-read, since
 //     the entry already holds exactly what the origin holds;
-//   - a changed entry is invalidated and re-filled through the normal
+//   - a changed entry is evicted and re-filled through the normal
 //     fill pipeline under the matched rule's aspects: at or below
 //     sync_fill_max the fill completes synchronously — refreshed;
 //     above it one background loader fills — refreshing. Evicting
 //     before the fill also frees the old bytes, so a file that grew
 //     is not refused because its own old entry held the room;
-//   - an origin the stat cannot find invalidates the entry and
+//   - an origin the stat cannot find evicts the entry and
 //     reports not_cached; other origin errors fail the action.
 func (s *FileServer) Refresh(urlPath string) (RefreshStatus, error) {
 	name := strings.TrimPrefix(urlPath, "/")
@@ -102,7 +102,7 @@ func (s *FileServer) Refresh(urlPath string) (RefreshStatus, error) {
 		return RefreshRefreshed, nil
 	}
 
-	// Changed: entries are immutable after admission, so invalidate
+	// Changed: entries are immutable after admission, so evict
 	// and re-fill through the normal pipeline.
 	s.cache.Evict(name)
 	plan := s.planFill(aspects, st.Size)

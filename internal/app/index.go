@@ -77,7 +77,7 @@ func (s *FileServer) serveListingEntry(name, urlPath, key string, entry *domain.
 	if aspects.Cache == domain.CacheNever {
 		// Unreachable while config is restart-only (a never rule never
 		// stores, a restart clears the cache) — kept for totality, like
-		// the file path: invalidate, regenerate, do not store.
+		// the file path: evict, regenerate, do not store.
 		s.cache.Evict(key)
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
 		return s.generateListing(name, urlPath)
@@ -95,7 +95,7 @@ func (s *FileServer) serveListingEntry(name, urlPath, key string, entry *domain.
 	if fresh {
 		return s.listingFromEntry(entry, domain.DecisionHit), nil
 	}
-	// The directory changed: invalidate the old listing and regenerate
+	// The directory changed: evict the old listing and regenerate
 	// a NEW entry, answering with fresh bytes as STALE.
 	s.cache.Evict(key)
 	return s.fillListing(name, urlPath, domain.DecisionStale)

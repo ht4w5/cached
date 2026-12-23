@@ -99,7 +99,8 @@ each matcher and aspect; the semantics live in `docs/adr/0003`.
 
 Config and rule changes are restart-only in v1 — restart the process (or
 `docker compose restart cached`) to pick them up. The cache is memory-only: every
-restart starts cold and re-fills from live traffic. That is accepted by design.
+restart empties the cache (no warm-up persistence) and it re-fills from origin.
+That is accepted by design.
 
 ## Putting nginx in front
 
