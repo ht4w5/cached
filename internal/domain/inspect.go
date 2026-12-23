@@ -28,9 +28,9 @@ const (
 
 // EntryDump is one stored entry as the admin API reports it
 // (/api/entries, ticket 09): identity, size, the entry's own hit-path
-// stats, where retention holds it, and the freshness times. A snapshot
-// for analysis, not a live handle — the entry itself never leaves the
-// cache.
+// stats, where retention holds it, and the freshness and admission
+// times. A snapshot for analysis, not a live handle — the entry itself
+// never leaves the cache.
 type EntryDump struct {
 	// Key is the cache key: the root-relative origin name.
 	Key string
@@ -47,6 +47,10 @@ type EntryDump struct {
 	// LastAccess is the entry's last completed HIT response (or its
 	// admission): the recency the dump sorts by.
 	LastAccess time.Time
+	// Admitted is when the entry was committed — the one moment its
+	// admission was recorded. The dump's age_seconds counts from it
+	// (spec story 30's "age").
+	Admitted time.Time
 }
 
 // ShardUsage is one shard's byte accounting (GLOSSARY: Shard) for the

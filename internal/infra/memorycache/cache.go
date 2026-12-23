@@ -286,7 +286,8 @@ func (c *Cache) Stats() domain.Stats {
 }
 
 // Entries snapshots every stored entry for the admin dump (/api/entries,
-// ticket 09): key, size, hit-path stats, retention segment, and times.
+// ticket 09): key, size, hit-path stats, retention segment, and times
+// (last access, admission — the dump's age_seconds counts from it).
 // The order is unspecified — the caller sorts and limits. Each shard's
 // lock is held only while its own entries are read.
 func (c *Cache) Entries() []domain.EntryDump {
@@ -302,6 +303,7 @@ func (c *Cache) Entries() []domain.EntryDump {
 				Segment:     s.policy.Segment(e),
 				ModTime:     e.ModTime,
 				LastAccess:  e.AccessedAt(),
+				Admitted:    e.AdmittedAt(),
 			})
 		}
 		s.mu.Unlock()

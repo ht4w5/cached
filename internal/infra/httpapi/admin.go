@@ -176,9 +176,11 @@ const (
 const defaultEntriesLimit = 100
 
 // handleEntries dumps the stored entries: key, size, hits, bytes
-// served, retention segment, and times, ranked by ?sort=bytes|hits|
-// size|recent (default bytes, descending) and truncated to ?limit=N
-// (default 100). The dump is a snapshot for analysis, not a live view.
+// served, retention segment, times, and age in seconds since
+// admission (age_seconds, spec story 30's "age"), ranked by ?sort=
+// bytes|hits|size|recent (default bytes, descending) and truncated to
+// ?limit=N (default 100). The dump is a snapshot for analysis, not a
+// live view.
 func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -222,6 +224,13 @@ func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]entryJSON, 0, len(dumps))
 	for _, d := range dumps {
+		// Integer seconds since admission (spec story 30's "age"),
+		// floored at zero — the admission is always in the past, but a
+		// wall-clock step back must never surface as a negative age.
+		age := time.Since(d.Admitted)
+		if age < 0 {
+			age = 0
+		}
 		entries = append(entries, entryJSON{
 			Key:         d.Key,
 			Size:        d.Size,
@@ -230,6 +239,7 @@ func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 			Segment:     string(d.Segment),
 			ModTime:     d.ModTime.UTC().Format(time.RFC3339),
 			LastAccess:  d.LastAccess.UTC().Format(time.RFC3339),
+			AgeSeconds:  int64(age / time.Second),
 		})
 	}
 	writeJSON(w, http.StatusOK, entriesResponseJSON{
@@ -253,7 +263,9 @@ type entriesResponseJSON struct {
 
 // entryJSON is one stored entry in the dump: the identity, size, and
 // hit-path stats of a cached file, the retention segment holding it,
-// and its times as RFC 3339.
+// its times as RFC 3339, and its age as whole seconds since admission
+// (age_seconds, spec story 30's "age" — additive to the original
+// fields, so existing consumers keep decoding).
 type entryJSON struct {
 	Key         string `json:"key"`
 	Size        int64  `json:"size"`
@@ -262,6 +274,7 @@ type entryJSON struct {
 	Segment     string `json:"segment"`
 	ModTime     string `json:"modtime"`
 	LastAccess  string `json:"last_access"`
+	AgeSeconds  int64  `json:"age_seconds"`
 }
 
 // --- /api/refresh, /api/evict, /api/flush ---

@@ -745,6 +745,39 @@ func TestAdminEntriesEmptyCacheDumpsEmptyArray(t *testing.T) {
 	}
 }
 
+func TestAdminEntriesReportAdmissionAge(t *testing.T) {
+	// Spec story 30 lists "age" among the dump's facts: an entry
+	// records its admission once, at the commit that stores it, and
+	// the dump exposes it as age_seconds — whole seconds since
+	// admission, additive to the existing fields. The age is decoded
+	// through a test-local view with a pointer field so the assertion
+	// itself is the red: pre-fix, the field simply is not there.
+	f := newAdminFixture(t, "")
+
+	mainGet(t, f, "/file.txt") // MISS: commits one entry
+
+	_, body := adminGet(t, f.admin.URL+"/api/entries")
+	var dump struct {
+		Entries []struct {
+			Key        string `json:"key"`
+			AgeSeconds *int64 `json:"age_seconds"`
+		} `json:"entries"`
+	}
+	decodeJSON(t, "/api/entries", body, &dump)
+	if len(dump.Entries) != 1 {
+		t.Fatalf("dump returned %d entries, want the one committed file", len(dump.Entries))
+	}
+	if dump.Entries[0].Key != "file.txt" {
+		t.Fatalf("dump key = %q, want file.txt", dump.Entries[0].Key)
+	}
+	if dump.Entries[0].AgeSeconds == nil {
+		t.Fatalf("entry has no age_seconds field — the dump must expose the admission age (spec story 30): %s", body)
+	}
+	if *dump.Entries[0].AgeSeconds < 0 {
+		t.Errorf("fresh entry age_seconds = %d, want a non-negative count", *dump.Entries[0].AgeSeconds)
+	}
+}
+
 func equal(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
