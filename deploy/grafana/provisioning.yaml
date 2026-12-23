@@ -1,0 +1,16 @@
+# Grafana dashboard provider for cached-overview.json.
+# Copy next to Grafana's provisioning/dashboards directory and mount the
+# dashboard JSON under options.path, e.g. /var/lib/grafana/dashboards.
+apiVersion: 1
+
+providers:
+  - name: cached
+    orgId: 1
+    folder: cached
+    folderUid: cached
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

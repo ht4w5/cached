@@ -273,6 +273,8 @@ backend's own responses, so the same `curl` works against the listen address dir
 - [deploy/nginx/](deploy/nginx/) — Unix-socket and TCP frontend configs.
 - [deploy/docker-compose.yml](deploy/docker-compose.yml) — reference deployment
   built around the three-layer memory scheme.
+- [deploy/grafana/](deploy/grafana/) — Grafana dashboard for the `/metrics` endpoint
+  (importable JSON + provisioning example).
 - [GLOSSARY.md](GLOSSARY.md) — serving decisions, freshness actions, cache
   structure, filling.
 - [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
