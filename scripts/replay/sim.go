@@ -1,0 +1,642 @@
+// The offline replay core: an in-memory, single-threaded mirror of the
+// W-TinyLFU retention policy (internal/infra/memorycache, ADR-0001)
+// and the reserve-before-read hard cap (ADR-0002). Behavior must stay
+// identical to the real package: shared constants are imported
+// (memorycache.WeightUnit, domain.EntryOverhead), the hash and shard
+// routing mirror memorycache.hash64 and Cache.shard byte for byte, and
+// parity_test.go fails the build when either side drifts. What the
+// replay approximates by design (immediate fill commits, zero-delta
+// origins, no revalidation) is a documented dataset limitation, not a
+// policy difference — see docs/replay.md.
+package main
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+	"os"
+	"sort"
+
+	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/infra/memorycache"
+)
+
+const (
+	goldenRatio = 0x9E3779B97F4A7C15
+	// weightUnit is the byte-weighted sketch increment unit
+	// (ADR-0001), imported from the policy so the sim cannot drift.
+	weightUnit = int64(memorycache.WeightUnit)
+	// entryOverhead is the fixed per-entry accounting charge, imported
+	// from the domain the real cache bills against.
+	entryOverhead = int64(domain.EntryOverhead)
+)
+
+type fileInfo struct {
+	size      int64
+	accounted int64
+	h64       uint64
+	shard32   uint32
+}
+
+type node struct {
+	id        int32
+	accounted int64
+	seg       uint8 // 0 window, 1 probation, 2 protected
+	prev      *node
+	next      *node
+	inCache   bool
+}
+
+type list struct {
+	head, tail *node
+	bytes      int64
+}
+
+func (l *list) pushFront(n *node) {
+	l.bytes += n.accounted
+	n.prev = nil
+	n.next = l.head
+	if l.head != nil {
+		l.head.prev = n
+	} else {
+		l.tail = n
+	}
+	l.head = n
+}
+
+func (l *list) remove(n *node) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		l.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		l.tail = n.prev
+	}
+	n.prev, n.next = nil, nil
+	l.bytes -= n.accounted
+}
+
+func (l *list) moveToFront(n *node) {
+	if l.head == n {
+		return
+	}
+	// unlink without changing bytes
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		l.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		l.tail = n.prev
+	}
+	n.prev = nil
+	n.next = l.head
+	if l.head != nil {
+		l.head.prev = n
+	} else {
+		l.tail = n
+	}
+	l.head = n
+}
+
+type sketch struct {
+	rows  [4][]byte // packed counters, low nibble = even cell, high = odd
+	mask  uint64    // cells-per-row minus one (a power of two)
+	cells uint64    // total counters across the rows: the halving pace
+	adds  uint64    // weighted additions since the last halving
+}
+
+func newSketch(widthBits int) sketch {
+	cells := uint64(1) << uint(widthBits)
+	s := sketch{mask: cells - 1, cells: cells * 4}
+	for i := range s.rows {
+		s.rows[i] = make([]byte, cells/2)
+	}
+	return s
+}
+
+func (s *sketch) add(h uint64, inc uint8) {
+	for r := uint64(0); r < 4; r++ {
+		idx := (h + r*goldenRatio) & s.mask
+		b := &s.rows[r][idx>>1]
+		shift := (idx & 1) * 4
+		// Byte-identical to memorycache's add, packing quirk
+		// included: an even cell's increment reads the whole byte, so
+		// a nonzero odd neighbor in that byte saturates it to 15 in one
+		// step. Over-counting only — conservative for admission, and
+		// count-min's min-of-rows masks most of it. The parity test
+		// pins this equivalence; changing either side must change both.
+		v := (*b >> shift) + inc
+		if v > 0x0F {
+			v = 0x0F
+		}
+		*b = (*b &^ (0x0F << shift)) | (v << shift)
+	}
+	s.adds += uint64(inc)
+	if s.adds >= s.cells/2 {
+		s.halve()
+		s.adds = 0
+	}
+}
+
+func (s *sketch) estimate(h uint64) uint8 {
+	est := uint8(0x0F)
+	for r := uint64(0); r < 4; r++ {
+		idx := (h + r*goldenRatio) & s.mask
+		v := (s.rows[r][idx>>1] >> ((idx & 1) * 4)) & 0x0F
+		if v < est {
+			est = v
+		}
+	}
+	return est
+}
+
+// halve halves every counter, rounding down: yesterday's popularity
+// ages out. Both nibbles shift toward zero; the mask drops the bit
+// that leaks across the nibble boundary.
+func (s *sketch) halve() {
+	for _, row := range s.rows {
+		for i, b := range row {
+			row[i] = (b >> 1) & 0x77
+		}
+	}
+}
+
+type shard struct {
+	quota int64
+	sk    sketch
+	lists [3]list
+}
+
+func (s *shard) held() int64 { return s.lists[0].bytes + s.lists[1].bytes + s.lists[2].bytes }
+
+func (s *shard) victim() *node {
+	for i := 0; i < 3; i++ {
+		if s.lists[i].tail != nil {
+			return s.lists[i].tail
+		}
+	}
+	return nil
+}
+
+func (s *shard) mainTail() *node {
+	if s.lists[1].tail != nil {
+		return s.lists[1].tail
+	}
+	return s.lists[2].tail
+}
+
+// peekVictims walks the eviction order — window tail to head, then
+// probation, then protected, exactly as the reserve loop would take
+// them — accumulating bytes and calling visit for each entry the fill
+// would evict, stopping once the shard would hold need. It never
+// mutates the lists: it is the size-aware admission prototypes' view
+// of the eviction set a candidate would cause.
+func (s *shard) peekVictims(need int64, visit func(v *node, seg uint8) bool) {
+	evicted := int64(0)
+	for i := 0; i < 3; i++ {
+		for n := s.lists[i].tail; n != nil; n = n.prev {
+			if s.held()-evicted+need <= s.quota {
+				return
+			}
+			evicted += n.accounted
+			if !visit(n, uint8(i)) {
+				return
+			}
+		}
+	}
+}
+
+// sizeAdmitOK applies the size-aware admission prototype on top of the
+// production single-victim compare, which has already passed — the
+// guards are additional constraints, never looser than production.
+// Sim-only (plans/24h-replay-tuning.md item 3); the production policy
+// has none of this, and adopting a mode requires replay evidence plus
+// an ADR-0001 pass first.
+func sizeAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
+	candEst := s.sk.estimate(fi.h64)
+	switch cfg.sizeMode {
+	case "hot":
+		// Don't evict anyone hotter than the candidate: beat the max
+		// estimate over the whole eviction set the fill would cause.
+		maxEst := uint8(0)
+		s.peekVictims(fi.accounted, func(v *node, _ uint8) bool {
+			if e := s.sk.estimate(files[v.id].h64); e > maxEst {
+				maxEst = e
+			}
+			return true
+		})
+		return candEst > maxEst
+	case "th":
+		// Candidates above a fraction of the shard quota must also
+		// have proven themselves: a minimum sketch estimate.
+		if fi.accounted > int64(cfg.sizeFrac*float64(s.quota)) {
+			return candEst >= cfg.sizeThresh
+		}
+		return true
+	case "prot":
+		// Protected entries are the proven ones: an oversized
+		// candidate may not demote any of them.
+		if fi.accounted > int64(cfg.sizeFrac*float64(s.quota)) {
+			ok := true
+			s.peekVictims(fi.accounted, func(_ *node, seg uint8) bool {
+				if seg == 2 {
+					ok = false
+					return false
+				}
+				return true
+			})
+			return ok
+		}
+		return true
+	}
+	return true
+}
+
+type simConfig struct {
+	capGiB        float64
+	shards        int
+	weight        string
+	maxEntryGiB   float64
+	sketchBits    int
+	windowRatio   float64
+	protRatio     float64
+	syncFillMiB   float64
+	largeShards   int     // optional two-tier: >0 = number of large-quota shards
+	largeQuotaGiB float64 // optional two-tier: quota of each large shard
+
+	// Size-aware admission prototype (plans/24h-replay-tuning.md
+	// item 3): sim-only, NOT in the production policy. The zero value
+	// (and "off") is the production single-victim compare, which is
+	// what parity_test.go pins against memorycache.
+	sizeMode   string  // "" (off) | "hot" | "th" | "prot"
+	sizeFrac   float64 // th/prot: candidates above this fraction of the shard quota
+	sizeThresh uint8   // th: minimum sketch estimate for such candidates
+	sizeSpec   string  // original spec text, for the result label
+}
+
+type result struct {
+	cfgName           string
+	requests          int64
+	hits              int64
+	syncMiss          int64
+	bypass            int64
+	asyncReq          int64
+	fillsStored       int64
+	fillsReject       int64
+	fillsCapFail      int64
+	evictions         int64
+	hitBytes          uint64 // HIT responses only
+	ramBytes          uint64 // HIT + sync MISS served from RAM
+	diskBytes         uint64 // BYPASS streamed from disk
+	fillBytes         uint64 // full-file origin reads for stored fills
+	bodyBytes         uint64
+	finalEntries      int64
+	finalAccounted    int64
+	maxShardAccounted int64
+	hourReq           [24]int64
+	hourHit           [24]int64
+	hourHitBytes      [24]uint64
+	hourBody          [24]uint64
+}
+
+// hash64s mirrors memorycache.hash64 exactly (the sketch's cell
+// hashing); parity_test.go pins the equivalence.
+func hash64s(s string) uint64 {
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 29
+	return h
+}
+
+// hash32 mirrors the real cache's shard routing (Cache.shard: FNV-1a
+// 32-bit, modulo the shard count); parity_test.go pins it.
+func hash32(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func accessWeight(weight string, accounted int64) uint8 {
+	units := uint64(accounted / weightUnit)
+	switch weight {
+	case "bytes":
+		if units == 0 {
+			return 1
+		}
+		if units > 15 {
+			units = 15
+		}
+		return uint8(units)
+	case "hybrid":
+		if units == 0 {
+			return 1
+		}
+		v := uint64(bits.Len64(units))
+		if v > 15 {
+			v = 15
+		}
+		return uint8(v)
+	default:
+		return 1
+	}
+}
+
+func sketchWidthFor(widthBits, shards int) int {
+	if shards <= 1 {
+		return widthBits
+	}
+	shift := uint(bits.Len(uint(shards - 1)))
+	w := widthBits - int(shift)
+	if w < 4 {
+		w = 4
+	}
+	return w
+}
+
+// replayTrace collects per-event decisions and the final state when
+// tracing is non-nil; the dataset replay leaves it nil. parity_test.go
+// enables it to compare the sim against the real memorycache package.
+type replayTrace struct {
+	classes   []uint8 // one decision class per replayed event, in order
+	resident  []int32 // file ids resident at the end, shard then list order
+	segs      []uint8 // segment of each resident id, parallel to resident
+	shardHeld []int64 // per-shard accounted bytes at the end
+}
+
+// Decision classes, named by the outcome observable at the real
+// cache's seam (Lookup/Fill/FillAlways): an unpinned fill the seam can
+// only report as "not stored" is tcNotStored whether the sim counted
+// it as an admission rejection or a quota failure — the parity test
+// compares classes, not the sim's finer internal counters.
+const (
+	tcBypass    uint8 = iota // over max_entry_size: never considered for storage
+	tcHit                    // served from a stored entry
+	tcStored                 // miss, admitted and stored
+	tcNotStored              // miss, refused (admission, or the shard quota)
+	tcCapFail                // forced fill the shard quota refused (ErrCapRefused)
+)
+
+// tracing is the parity test's hook; nil during dataset replays.
+var tracing *replayTrace
+
+// trace records one event's decision class when tracing is enabled.
+func trace(class uint8) {
+	if tracing != nil {
+		tracing.classes = append(tracing.classes, class)
+	}
+}
+
+// pathOf maps a file id back to its dataset path; run()'s DUMP output
+// and the loader's pin lookup share it.
+var pathOf []string
+
+func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []uint8, nFiles int, pinSet map[int32]bool) result {
+	nodes := make([]node, nFiles)
+	smallN := cfg.shards
+	largeN := cfg.largeShards
+	totalN := smallN + largeN
+	capBytes := int64(cfg.capGiB * float64(1<<30))
+	largeQuota := int64(cfg.largeQuotaGiB * float64(1<<30))
+	largeTotal := int64(largeN) * largeQuota
+	smallTotal := capBytes - largeTotal
+	if largeN == 0 {
+		smallTotal = capBytes
+	}
+	smallQuota := smallTotal / int64(smallN)
+	if smallQuota < 1 {
+		panic("small quota invalid")
+	}
+	shards := make([]shard, totalN)
+	perShardBits := sketchWidthFor(cfg.sketchBits, totalN)
+	for i := range shards {
+		q := smallQuota
+		if largeN > 0 && i >= smallN {
+			q = largeQuota
+		}
+		shards[i].quota = q
+		shards[i].sk = newSketch(perShardBits)
+	}
+	maxEntry := int64(cfg.maxEntryGiB * float64(1<<30))
+	if cfg.maxEntryGiB >= 1e6 {
+		maxEntry = math.MaxInt64
+	}
+	syncFillMax := int64(cfg.syncFillMiB * float64(1<<20))
+
+	dump := os.Getenv("DUMP") != ""
+	var hitsByID []int64
+	var hitBytesByID []uint64
+	if dump {
+		hitsByID = make([]int64, nFiles)
+		hitBytesByID = make([]uint64, nFiles)
+	}
+	cfgName := fmt.Sprintf("cap=%.0fG shards=%d weight=%s max=%.2fG bits=%d win=%.2f prot=%.2f sync=%.0fM",
+		cfg.capGiB, totalN, cfg.weight, cfg.maxEntryGiB, cfg.sketchBits, cfg.windowRatio, cfg.protRatio, cfg.syncFillMiB)
+	if largeN > 0 {
+		cfgName += fmt.Sprintf(" twoTier(small=%d*%.3fG,large=%d*%.2fG)", smallN, float64(smallQuota)/(1<<30), largeN, cfg.largeQuotaGiB)
+	}
+	if cfg.sizeMode != "" && cfg.sizeMode != "off" {
+		cfgName += fmt.Sprintf(" sizeAdmit=%s", cfg.sizeSpec)
+	}
+	res := result{cfgName: cfgName}
+
+	for ei, id := range ids {
+		fi := &files[id]
+		body := bodies[ei]
+		hour := hours[ei]
+		res.requests++
+		res.bodyBytes += body
+		res.hourReq[hour]++
+		res.hourBody[hour] += body
+		n := &nodes[id]
+		shardIdx := fi.shard32 % uint32(totalN)
+		if largeN > 0 && fi.accounted > smallQuota {
+			shardIdx = uint32(smallN) + (fi.shard32 % uint32(largeN))
+		}
+		s := &shards[shardIdx]
+		if n.inCache {
+			// HIT: Touch
+			s.sk.add(fi.h64, accessWeight(cfg.weight, fi.accounted))
+			switch n.seg {
+			case 0: // window
+				s.lists[0].moveToFront(n)
+			case 2: // protected
+				s.lists[2].moveToFront(n)
+			case 1: // probation -> protected
+				s.lists[1].remove(n)
+				n.seg = 2
+				s.lists[2].pushFront(n)
+				windowBudget := int64(float64(s.quota) * cfg.windowRatio)
+				protectedBudget := int64(float64(s.quota-windowBudget) * cfg.protRatio)
+				for s.lists[2].bytes > protectedBudget && s.lists[2].head != s.lists[2].tail {
+					d := s.lists[2].tail
+					s.lists[2].remove(d)
+					d.seg = 1
+					s.lists[1].pushFront(d)
+				}
+			}
+			res.hits++
+			res.hitBytes += body
+			if dump {
+				hitsByID[id]++
+				hitBytesByID[id] += body
+			}
+			res.ramBytes += body
+			res.hourHit[hour]++
+			res.hourHitBytes[hour] += body
+			trace(tcHit)
+			continue
+		}
+		// MISS path
+		pinned := pinSet[id]
+		if !pinned && fi.size > maxEntry {
+			res.bypass++
+			res.diskBytes += body
+			trace(tcBypass)
+			continue
+		}
+		// Admit: sketch add then compare if over quota
+		s.sk.add(fi.h64, accessWeight(cfg.weight, fi.accounted))
+		admitted := true
+		if !pinned && s.held()+fi.accounted > s.quota {
+			victim := s.victim()
+			if victim != nil {
+				admitted = s.sk.estimate(fi.h64) > s.sk.estimate(files[victim.id].h64)
+				if admitted && cfg.sizeMode != "" && cfg.sizeMode != "off" {
+					admitted = sizeAdmitOK(cfg, s, fi, files)
+				}
+			}
+		}
+		if !admitted {
+			res.fillsReject++
+			res.bypass++
+			res.diskBytes += body
+			trace(tcNotStored)
+			continue
+		}
+		// reserve-before-read eviction
+		stored := false
+		if fi.accounted > s.quota {
+			res.fillsCapFail++
+			if pinned {
+				trace(tcCapFail)
+			} else {
+				trace(tcNotStored)
+			}
+		} else {
+			ok := true
+			for s.held()+fi.accounted > s.quota {
+				v := s.victim()
+				if v == nil {
+					ok = false
+					break
+				}
+				// evict pressure
+				s.lists[v.seg].remove(v)
+				v.inCache = false
+				res.evictions++
+			}
+			if !ok {
+				res.fillsCapFail++
+				if pinned {
+					trace(tcCapFail)
+				} else {
+					trace(tcNotStored)
+				}
+			} else {
+				stored = true
+			}
+		}
+		async := fi.size > syncFillMax
+		if stored {
+			// commit: insert window, spill
+			n.id = id
+			n.accounted = fi.accounted
+			n.seg = 0
+			n.prev, n.next = nil, nil
+			n.inCache = true
+			s.lists[0].pushFront(n)
+			windowBudget := int64(float64(s.quota) * cfg.windowRatio)
+			for s.lists[0].bytes > windowBudget && s.lists[0].tail != nil {
+				cand := s.lists[0].tail
+				mt := s.mainTail()
+				if mt != nil && s.sk.estimate(files[cand.id].h64) < s.sk.estimate(files[mt.id].h64) {
+					break
+				}
+				s.lists[0].remove(cand)
+				cand.seg = 1
+				s.lists[1].pushFront(cand)
+			}
+			res.fillsStored++
+			res.fillBytes += uint64(fi.size)
+			trace(tcStored)
+			if async {
+				res.asyncReq++
+				res.bypass++
+				res.diskBytes += body
+			} else {
+				res.syncMiss++
+				res.ramBytes += body
+			}
+		} else {
+			res.bypass++
+			res.diskBytes += body
+		}
+	}
+	for _, s := range shards {
+		for i := 0; i < 3; i++ {
+			for n := s.lists[i].head; n != nil; n = n.next {
+				res.finalEntries++
+			}
+		}
+		res.finalAccounted += s.held()
+		if s.held() > res.maxShardAccounted {
+			res.maxShardAccounted = s.held()
+		}
+		if tracing != nil {
+			tracing.shardHeld = append(tracing.shardHeld, s.held())
+			for i := 0; i < 3; i++ {
+				for n := s.lists[i].head; n != nil; n = n.next {
+					tracing.resident = append(tracing.resident, n.id)
+					tracing.segs = append(tracing.segs, n.seg)
+				}
+			}
+		}
+	}
+	if dump {
+		type pair struct {
+			id int32
+			hb uint64
+			h  int64
+		}
+		ps := make([]pair, 0, nFiles)
+		for id := 0; id < nFiles; id++ {
+			if hitBytesByID[id] > 0 {
+				ps = append(ps, pair{int32(id), hitBytesByID[id], hitsByID[id]})
+			}
+		}
+		if os.Getenv("DUMP") == "HITS" {
+			sort.Slice(ps, func(i, j int) bool { return ps[i].h > ps[j].h })
+		} else {
+			sort.Slice(ps, func(i, j int) bool { return ps[i].hb > ps[j].hb })
+		}
+		for i := 0; i < len(ps) && i < 20; i++ {
+			id := ps[i].id
+			fmt.Printf("DUMP\t%012d\t%s\thits=%d\thitBytes=%.2fGB\tsize=%.1fMiB\n", ps[i].hb, pathOf[id], ps[i].h, float64(ps[i].hb)/(1<<30), float64(files[id].size)/(1<<20))
+		}
+	}
+	return res
+}

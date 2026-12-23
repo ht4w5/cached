@@ -32,9 +32,11 @@ const (
 	MaxSketchWidthBits = 30
 )
 
-// weightUnit is the traffic unit of the byte-weighted sketch
-// increments (ADR-0001): 64KiB per unit.
-const weightUnit = 1 << 16
+// WeightUnit is the traffic unit of the byte-weighted sketch
+// increments (ADR-0001): 64KiB per unit. Exported so the offline
+// replay simulator (scripts/replay) single-sources the policy
+// contract instead of copying the constant.
+const WeightUnit = 1 << 16
 
 // retentionOptions is one cache's resolved retention configuration.
 type retentionOptions struct {
@@ -307,7 +309,7 @@ func (p *wtinylfu) held() int64 {
 // are at least 1 so small files still rank, and the sketch saturates
 // anything larger.
 func (p *wtinylfu) accessWeight(accounted int64) uint8 {
-	units := uint64(accounted / weightUnit)
+	units := uint64(accounted / WeightUnit)
 	switch p.weight {
 	case domain.WeightBytes:
 		if units == 0 {
