@@ -200,6 +200,7 @@ func TestRunServesFilesAndStopsOnContextCancel(t *testing.T) {
 		`"message":"starting"`,
 		`"version":"` + identity.Version() + `"`,
 		`"commit":"` + identity.Commit() + `"`,
+		`"build_date":"` + identity.BuildDate() + `"`,
 		`"dirty":"` + identity.Dirty() + `"`,
 		`"go_version":"` + identity.GoVersion() + `"`,
 		`"platform":"` + identity.Platform() + `"`,
