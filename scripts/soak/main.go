@@ -725,15 +725,15 @@ func (s *soak) gates(live *gateKeeper, final map[string]int64) []string {
 	// prove — a run that only hammered hits proves nothing about
 	// fills, pins, or refusals.
 	cover := map[string]string{
-		`cached_rule_decisions_total{decision="forced_admission"}`:   "the pinned `cache: always` file was never admitted",
-		`cached_rule_decisions_total{decision="always_cap_refusal"}`: "the over-cap `cache: always` file was never refused",
-		`cached_rule_decisions_total{decision="never_bypass"}`:       "the `cache: never` file was never streamed",
-		`cached_fills_total{mode="async"}`:                           "no async fill ever ran",
-		`cached_fills_total{mode="sync"}`:                            "no sync fill ever ran",
-		`cached_evictions_total`:                                     "no eviction ever happened (no churn — fixture fits the cap?)",
-		`cached_responses_total{decision="hit"}`:                     "no HIT ever served",
-		`cached_responses_total{decision="miss"}`:                    "no MISS ever served",
-		`cached_responses_total{decision="bypass"}`:                  "no BYPASS ever served",
+		`cached_rule_decisions_total{kind="forced_admission"}`:   "the pinned `cache: always` file was never admitted",
+		`cached_rule_decisions_total{kind="always_cap_refusal"}`: "the over-cap `cache: always` file was never refused",
+		`cached_rule_decisions_total{kind="never_bypass"}`:       "the `cache: never` file was never streamed",
+		`cached_fills_total{mode="async"}`:                       "no async fill ever ran",
+		`cached_fills_total{mode="sync"}`:                        "no sync fill ever ran",
+		`cached_evictions_total`:                                 "no eviction ever happened (no churn — fixture fits the cap?)",
+		`cached_responses_total{decision="hit"}`:                 "no HIT ever served",
+		`cached_responses_total{decision="miss"}`:                "no MISS ever served",
+		`cached_responses_total{decision="bypass"}`:              "no BYPASS ever served",
 	}
 	for key, msg := range cover {
 		if final[key] == 0 {
@@ -850,9 +850,9 @@ func (s *soak) report(final map[string]int64) {
 		`cached_fills_total{mode="sync"}`,
 		`cached_fills_total{mode="async"}`,
 		`cached_evictions_total`,
-		`cached_rule_decisions_total{decision="forced_admission"}`,
-		`cached_rule_decisions_total{decision="always_cap_refusal"}`,
-		`cached_rule_decisions_total{decision="never_bypass"}`,
+		`cached_rule_decisions_total{kind="forced_admission"}`,
+		`cached_rule_decisions_total{kind="always_cap_refusal"}`,
+		`cached_rule_decisions_total{kind="never_bypass"}`,
 		`cached_reconcile_drift_total`,
 		`cached_integrity_failures_total`,
 	} {

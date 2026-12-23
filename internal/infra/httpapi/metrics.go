@@ -140,7 +140,11 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 		domain.RuleNeverBypass, domain.RuleForcedAdmission,
 		domain.RuleForcedFill, domain.RuleAlwaysCapRefusal,
 	} {
-		m.ruleDecision[kind] = m.set.NewCounter(fmt.Sprintf("cached_rule_decisions_total{decision=%q}", kind))
+		// The label is `kind`, not `decision`: these counters label
+		// GLOSSARY rule-decision kinds, leaving `decision` to the serving
+		// decisions (hit|miss|bypass|stale) the responses and latency
+		// series carry.
+		m.ruleDecision[kind] = m.set.NewCounter(fmt.Sprintf("cached_rule_decisions_total{kind=%q}", kind))
 	}
 
 	// Accounting state: gauges read the stashed snapshot, refreshed
