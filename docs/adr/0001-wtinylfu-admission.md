@@ -14,6 +14,8 @@ Consequences: admission is heuristic by design — correctness never depends on 
 revalidation are invariants). The weight default (hybrid) is to be validated against a 24h production
 dataset when it arrives. The frequency sketch is sized cache-wide and divided across shards: each
 shard gets `sketch_width_bits - ceil(log2(shards))` bits (minimum 4), with a total footprint of about
-`2^(bits+1)` bytes at power-of-two shard counts (~8MiB at the default 22, ~16MiB at 23). That
-per-shard width also sets the halving (aging) pace (`cells/2` weighted additions), so width changes
-are not pure accuracy tuning and must be replayed.
+`2^(bits+1)` bytes at power-of-two shard counts (~32MiB at the default 24). Width is collision
+accuracy only: the halving (aging) pace is the separate explicit `sketch_aging_adds` knob (default
+`1<<20` weighted additions per shard, decoupled from width), so width and aging can be swept
+independently. Sketch cells are packed two 4-bit counters per byte; increments mask the target nibble
+before adding so neighboring cells never bleed into each other.

@@ -20,16 +20,19 @@
 //
 //	capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
 //	protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB
-//	[,sizeAdmit]]]
+//	[,sizeAdmit[,sketchAgingAdds]]]]
 //
-// with weight one of requests|bytes|hybrid, maxEntryGiB >= 1e6
-// meaning unlimited, and the optional sizeAdmit selecting the
-// size-aware admission prototype (sim-only, not the production
-// policy): off (default) | hot | thF:T | protF — e.g. th0.25:4,
-// prot0.10. hot requires a candidate to beat the max estimate over
-// everything it would evict; thF:T adds a minimum estimate T for
-// candidates above fraction F of the shard quota; protF forbids
-// oversized candidates from displacing protected entries. Environment: HOURLY=1 prints per-hour buckets
+// with weight one of requests|bytes|hybrid plus the sim-only
+// normalization prototypes hybridcapK|invlog|smallbudgetF[:KiB],
+// maxEntryGiB >= 1e6 meaning unlimited, and the optional sizeAdmit
+// selecting the size-aware admission prototype (sim-only, not the
+// production policy): off (default) | hot | thF:T | protF — e.g.
+// th0.25:4, prot0.10. hot requires a candidate to beat the max
+// estimate over everything it would evict; thF:T adds a minimum
+// estimate T for candidates above fraction F of the shard quota;
+// protF forbids oversized candidates from displacing protected
+// entries. The optional 12th field is sketchAgingAdds (0 = legacy
+// width-derived cells/2). Environment: HOURLY=1 prints per-hour buckets
 // (hours relative to the first event); DUMP[=HITS] prints the top
 // hit-byte (or hit-count) paths.
 //
@@ -49,6 +52,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
 
 func parseConfig(spec string) (simConfig, error) {
@@ -101,7 +106,12 @@ func parseConfig(spec string) (simConfig, error) {
 			return c, err
 		}
 	}
-	return c, nil
+	if len(parts) > 11 {
+		if c.sketchAgingAdds, err = strconv.ParseUint(parts[11], 10, 64); err != nil {
+			return c, err
+		}
+	}
+	return prepareWeight(c)
 }
 
 // parseSizeMode parses the optional 11th config field: the size-aware
@@ -168,8 +178,9 @@ func main() {
 	}
 	if len(configs) == 0 {
 		configs = append(configs, simConfig{
-			capGiB: 40, shards: 32, weight: "hybrid", maxEntryGiB: 1,
-			sketchBits: 22, windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4,
+			capGiB: 64, shards: 8, weight: "hybrid", maxEntryGiB: 6.25,
+			sketchBits: 24, sketchAgingAdds: memorycache.DefaultSketchAgingAdds,
+			windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4,
 		})
 	}
 

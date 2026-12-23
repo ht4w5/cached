@@ -140,6 +140,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		WindowRatio:     cfg.Cache.WindowRatio,
 		ProtectedRatio:  cfg.Cache.ProtectedRatio,
 		SketchWidthBits: cfg.Cache.SketchWidthBits,
+		SketchAgingAdds: cfg.Cache.SketchAgingAdds,
 		AdmissionWeight: cfg.Cache.AdmissionWeight,
 		// Opt-in integrity mode (ticket 10): per-entry CRC32C at
 		// admission, verified by the integrity sweep.

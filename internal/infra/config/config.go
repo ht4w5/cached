@@ -221,11 +221,14 @@ type Cache struct {
 	// SketchWidthBits sizes the cache-wide frequency sketch: 4 rows
 	// of 2^bits 4-bit counters, packed two per byte (~2^(bits+1) bytes
 	// total at power-of-two shard counts). Each shard gets widthBits -
-	// ceil(log2(shards)) bits (minimum MinSketchWidthBits), and that
-	// per-shard width also sets the sketch halving pace (cells/2
-	// weighted additions), so width trades collision accuracy against
-	// aging speed.
+	// ceil(log2(shards)) bits (minimum MinSketchWidthBits). Width is a
+	// pure collision-accuracy knob because aging has its own setting.
 	SketchWidthBits int
+
+	// SketchAgingAdds is the per-shard weighted-addition count between
+	// sketch halvings (aging); default 1<<20. Zero preserves the legacy
+	// width-derived cells/2 pace.
+	SketchAgingAdds uint64
 
 	// AdmissionWeight selects the sketch increment per access.
 	AdmissionWeight domain.AdmissionWeight
@@ -402,6 +405,7 @@ type cacheFile struct {
 	WindowRatio     scalar `yaml:"window_ratio"`
 	ProtectedRatio  scalar `yaml:"protected_ratio"`
 	SketchWidthBits scalar `yaml:"sketch_width_bits"`
+	SketchAgingAdds scalar `yaml:"sketch_aging_adds"`
 	AdmissionWeight string `yaml:"admission_weight"`
 
 	// Self-audit sweeps (ticket 10): the reconcile cadence, the opt-in
@@ -546,6 +550,7 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		WindowRatio:     memorycache.DefaultWindowRatio,
 		ProtectedRatio:  memorycache.DefaultProtectedRatio,
 		SketchWidthBits: memorycache.DefaultSketchWidthBits,
+		SketchAgingAdds: memorycache.DefaultSketchAgingAdds,
 		AdmissionWeight: domain.WeightHybrid,
 		RevalidateTTL:   DefaultCacheRevalidateTTL,
 
@@ -605,6 +610,14 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 				string(file.Cache.SketchWidthBits), memorycache.MinSketchWidthBits, memorycache.MaxSketchWidthBits)
 		}
 		cfg.Cache.SketchWidthBits = n
+	}
+	if file.Cache.SketchAgingAdds != "" {
+		n, err := strconv.ParseUint(strings.TrimSpace(string(file.Cache.SketchAgingAdds)), 10, 64)
+		if err != nil || n > memorycache.MaxSketchAgingAdds {
+			return nil, fmt.Errorf("cache.sketch_aging_adds: invalid threshold %q (want 0..%d; 0 = legacy width-derived cells/2)",
+				string(file.Cache.SketchAgingAdds), memorycache.MaxSketchAgingAdds)
+		}
+		cfg.Cache.SketchAgingAdds = n
 	}
 	if file.Cache.AdmissionWeight != "" {
 		switch w := domain.AdmissionWeight(strings.TrimSpace(file.Cache.AdmissionWeight)); w {

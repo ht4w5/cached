@@ -59,51 +59,48 @@ tracked repository. This file holds only the general plan and follow-up work.
     in the tool for future regime shifts (a small-file SLA, an anti-abuse/policy change that
     alters the large-object mix), to be re-swept on a fresh window.
 
-- [ ] **Sketch increment nibble mask (production follow-up, evidence-gated).**
-  - `memorycache`'s `countMinSketch.add` reads the whole byte for an even cell, so a nonzero odd
-    neighbor saturates it in one step — over-count only (conservative for admission, mostly
-    masked by count-min's min-of-rows), deliberately mirrored by `scripts/replay` and pinned by
-    the parity test. Fixing the nibble mask is an admission-behavior change: replay before and
-    after on a fresh window, update the simulator in the same slice, and pass it through
-    ADR-0001. Skip unless collision-accuracy evidence shows the inflation matters.
+- [x] **Sketch increment nibble mask (production follow-up, evidence-gated).**
+  - Done. Audit on the two 24h windows showed ~5.2% of cell writes had a nonzero odd neighbor and
+    ~0.16–0.52% of estimates differed (via uint8 wraparound, both over- and under-counting — the
+    old "over-count only" note was incomplete). Fixing the mask in `sketch.go` + `scripts/replay`
+    shifted the 64G/8/6.25G/bits=23 profile by +3.44 pp request / +2.25 pp byte hit on window 1
+    (above the >0.5 pp gate) and -0.06 / -0.14 pp on window 2. Adopted with nibble-isolation tests,
+    parity pin, ADR-0001 + `docs/replay.md` updates; local evidence `results-fixed.tsv`,
+    `results-aging-w1.tsv`, `.dev/replay-24h-w2/`.
 
-- [ ] **Decouple sketch aging from sketch width.**
-  - Add an explicit aging control (e.g. halve after N weighted additions or a time interval)
-    independent of width.
-  - Re-run width sweeps to find the actual collision/accuracy knee and update documentation/tests.
+- [x] **Decouple sketch aging from sketch width.**
+  - Done. Explicit count-based `cache.sketch_aging_adds` (weighted additions per shard between
+    halvings; `0` preserves legacy `cells/2`), threaded config → `Options` → policy/sketch and the
+    replay simulator, pinned by the parity test with explicit aging. Sweeps at 64G chose
+    `sketch_aging_adds: 1048576` and `sketch_width_bits: 24` (collision knee on both windows);
+    documented in ADR-0001, README, config example, and tests.
 
-- [ ] **Evaluate admission-weight normalization for small-file reuse.**
-  - Prototype normalized/capped weights (frequency-per-byte or bounded size weight) and/or a
-    small-object admission budget.
-  - Compare against the existing `hybrid`/`requests`/`bytes` modes on both request and byte hit
-    rate; if a default changes, update ADR-0001 and keep the old modes as fallbacks.
+- [x] **Evaluate admission-weight normalization for small-file reuse.**
+  - Done (negative result: no ADR-0001/default change; production stays `hybrid`). Added sim-only
+    `hybridcapK`, `invlog`, and `smallbudgetF[:KiB]` prototypes; swept against
+    `requests`/`bytes`/`hybrid` on both 24h windows plus cap sweeps
+    (`results-weights-*.tsv`, local). No mode won on request and byte hit across both windows;
+    prototypes stay in `scripts/replay` for future regime shifts/SLA changes.
 
-- [ ] **Choose and validate the production tuning profile locally before rollout.**
-  - Use the corrected matrix (`results-tracked.tsv` locally, produced by the tracked
-    parity-pinned tool): the scratch-tool numbers predate the sketch-fidelity fix and are
-    superseded.
-  - Select the candidate profile using `.dev/replay-24h/findings.md` (cap, shard count,
-    `max_entry_size` within the per-shard quota, admission weight, sketch width, window ratio).
-  - Add exact-path pin rules only for verifiably immutable objects; verify each pinned object fits
-    its shard and that co-located pinned objects do not exceed the shard quota. Never apply
-    `revalidate: never` to mutable metadata paths.
-  - Check the 64 GiB option only if host memory and cost budgets allow scaling the container limit;
-    otherwise keep the smaller cap profile. Replay a second 24h window before treating the tuning
-    as stable.
-  - Shadow/canary deploy and compare `/metrics` decisions, bytes from cache vs disk, latency
-    histograms, fills, evictions, per-shard accounted/reserved gauges, and sweep counters against
-    replay expectations over 24–48h.
+- [x] **Choose and validate the production tuning profile locally before rollout.**
+  - Done locally: profile `64G / 8 shards / 6.25GiB max_entry / hybrid /
+    sketch_width_bits 24 / sketch_aging_adds 1048576 / window 0.01 / protected 0.80`
+    (config validated; memory scheme `64GiB < GOMEMLIMIT 66GiB < container 72g`).
+    Both 24h windows replayed with the fixed sketch and both new defaults; cap sweep
+    and pins recorded in local `.dev/replay-24h*` result files. The 48G dip persists on
+    window 1; window 2 is a low-request regime where `max_entry_size: 1GiB` and the
+    smaller cap win request hit, so the shadow/canary gate is required and
+    rollback/revisit triggers are documented in `.dev/replay-24h/findings.md`.
+  - Verified exact-path pins (only versioned immutable ISOs; shards 2/4/5/6 at
+    6.161/4.053/4.436/6.199GiB each under 8GiB quota; rejected co-locations noted)
+    and replay `-pin` runs; no mutable metadata pinned. Live shadow/canary deploy
+    remains an operator-host step (documented metric comparison + rollback gates).
 
-- [ ] **Variable shard sizes (only if oversized-object caching becomes a requirement).**
-  - Design: explicit per-shard quotas summing to `max_size`; size-class insertion at fill
-    (small entries may use any shard, oversized entries routed to large shards); sum(quotas) keeps
-    the reserve-before-read hard-cap invariant; update ADR-0002's fixed `cap/32` wording and skew
-    bound.
-  - Solve lookup without regressing hot hits: probe home + candidate large shard, use a small
-    `key -> shard` directory, or stat before lookup; size sketches/aging per shard quota; label
-    per-shard metrics.
-  - Replay before implementation against the uniform-shard baseline; adopt only if the
-    oversized-object benefit justifies the routing/complexity cost.
+- [x] **Variable shard sizes (only if oversized-object caching becomes a requirement).**
+  - Closed as not required. The 24h replay showed uniform per-shard quotas outperform both
+    two-tier fixed-pool variants at 40GiB and 64GiB (local `results-var*.tsv`), and objects
+    above one shard quota are rare (~1% of bytes) and stream `BYPASS`. Rejection recorded in
+    ADR-0002; design details below are kept only as a future reference.
 
 ## Verification gates
 

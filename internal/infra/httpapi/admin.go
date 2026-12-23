@@ -517,6 +517,7 @@ type cacheJSON struct {
 	WindowRatio     float64 `json:"window_ratio"`
 	ProtectedRatio  float64 `json:"protected_ratio"`
 	SketchWidthBits int     `json:"sketch_width_bits"`
+	SketchAgingAdds uint64  `json:"sketch_aging_adds"`
 	AdmissionWeight string  `json:"admission_weight"`
 	RevalidateTTL   string  `json:"revalidate_ttl"`
 
@@ -583,6 +584,7 @@ func (a *Admin) configDump() configJSON {
 			WindowRatio:     cfg.Cache.WindowRatio,
 			ProtectedRatio:  cfg.Cache.ProtectedRatio,
 			SketchWidthBits: cfg.Cache.SketchWidthBits,
+			SketchAgingAdds: cfg.Cache.SketchAgingAdds,
 			AdmissionWeight: string(cfg.Cache.AdmissionWeight),
 			RevalidateTTL:   cfg.Cache.RevalidateTTL.String(),
 

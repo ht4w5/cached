@@ -16,6 +16,8 @@ import (
 	"math/bits"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/ht4w5/cached/internal/domain"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
@@ -45,6 +47,7 @@ type node struct {
 	prev      *node
 	next      *node
 	inCache   bool
+	small     bool
 }
 
 type list struct {
@@ -105,15 +108,18 @@ func (l *list) moveToFront(n *node) {
 }
 
 type sketch struct {
-	rows  [4][]byte // packed counters, low nibble = even cell, high = odd
-	mask  uint64    // cells-per-row minus one (a power of two)
-	cells uint64    // total counters across the rows: the halving pace
-	adds  uint64    // weighted additions since the last halving
+	rows      [4][]byte // packed counters, low nibble = even cell, high = odd
+	mask      uint64    // cells-per-row minus one (a power of two)
+	agingAdds uint64    // weighted additions per halving
+	adds      uint64    // weighted additions since the last halving
 }
 
-func newSketch(widthBits int) sketch {
+func newSketch(widthBits int, agingAdds uint64) sketch {
 	cells := uint64(1) << uint(widthBits)
-	s := sketch{mask: cells - 1, cells: cells * 4}
+	if agingAdds == 0 {
+		agingAdds = (cells * 4) / 2
+	}
+	s := sketch{mask: cells - 1, agingAdds: agingAdds}
 	for i := range s.rows {
 		s.rows[i] = make([]byte, cells/2)
 	}
@@ -125,20 +131,17 @@ func (s *sketch) add(h uint64, inc uint8) {
 		idx := (h + r*goldenRatio) & s.mask
 		b := &s.rows[r][idx>>1]
 		shift := (idx & 1) * 4
-		// Byte-identical to memorycache's add, packing quirk
-		// included: an even cell's increment reads the whole byte, so
-		// a nonzero odd neighbor in that byte saturates it to 15 in one
-		// step. Over-counting only — conservative for admission, and
-		// count-min's min-of-rows masks most of it. The parity test
-		// pins this equivalence; changing either side must change both.
-		v := (*b >> shift) + inc
+		// Byte-identical to memorycache's add: mask the target nibble
+		// before adding, so the neighboring cell sharing the byte
+		// never leaks into this increment.
+		v := ((*b >> shift) & 0x0F) + inc
 		if v > 0x0F {
 			v = 0x0F
 		}
 		*b = (*b &^ (0x0F << shift)) | (v << shift)
 	}
 	s.adds += uint64(inc)
-	if s.adds >= s.cells/2 {
+	if s.adds >= s.agingAdds {
 		s.halve()
 		s.adds = 0
 	}
@@ -168,9 +171,10 @@ func (s *sketch) halve() {
 }
 
 type shard struct {
-	quota int64
-	sk    sketch
-	lists [3]list
+	quota      int64
+	sk         sketch
+	lists      [3]list
+	smallBytes int64
 }
 
 func (s *shard) held() int64 { return s.lists[0].bytes + s.lists[1].bytes + s.lists[2].bytes }
@@ -259,16 +263,24 @@ func sizeAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
 }
 
 type simConfig struct {
-	capGiB        float64
-	shards        int
-	weight        string
-	maxEntryGiB   float64
-	sketchBits    int
-	windowRatio   float64
-	protRatio     float64
-	syncFillMiB   float64
-	largeShards   int     // optional two-tier: >0 = number of large-quota shards
-	largeQuotaGiB float64 // optional two-tier: quota of each large shard
+	capGiB          float64
+	shards          int
+	weight          string
+	weightKind      uint8 // resolved by prepareWeight
+	weightCap       uint8 // hybridcapK cap
+	maxEntryGiB     float64
+	sketchBits      int
+	sketchAgingAdds uint64 // 0 = legacy width-derived cells/2
+	windowRatio     float64
+	protRatio       float64
+	syncFillMiB     float64
+	largeShards     int     // optional two-tier: >0 = number of large-quota shards
+	largeQuotaGiB   float64 // optional two-tier: quota of each large shard
+
+	// Admission-weight normalization prototypes (plans/cache-tuning-followups.md
+	// item 3): sim-only, never in the production policy.
+	smallBudgetFrac float64 // smallbudgetF: share of shard quota reserved for small entries
+	smallThreshold  int64   // smallbudgetF:T: size threshold in bytes
 
 	// Size-aware admission prototype (plans/24h-replay-tuning.md
 	// item 3): sim-only, NOT in the production policy. The zero value
@@ -330,10 +342,60 @@ func hash32(s string) uint32 {
 	return h
 }
 
-func accessWeight(weight string, accounted int64) uint8 {
+const (
+	wkRequests uint8 = iota
+	wkBytes
+	wkHybrid
+	wkHybridCap
+	wkInvLog
+)
+
+// prepareWeight resolves the admission-weight mode (including the
+// sim-only normalization prototypes) once per replay config.
+func prepareWeight(cfg simConfig) (simConfig, error) {
+	w := cfg.weight
+	switch {
+	case w == "requests":
+		cfg.weightKind = wkRequests
+	case w == "bytes":
+		cfg.weightKind = wkBytes
+	case w == "hybrid":
+		cfg.weightKind = wkHybrid
+	case strings.HasPrefix(w, "hybridcap"):
+		k, err := strconv.Atoi(strings.TrimPrefix(w, "hybridcap"))
+		if err != nil || k < 1 || k > 15 {
+			return cfg, fmt.Errorf("weight %q: hybridcapK needs K 1..15", w)
+		}
+		cfg.weightKind, cfg.weightCap = wkHybridCap, uint8(k)
+	case w == "invlog":
+		cfg.weightKind = wkInvLog
+	case strings.HasPrefix(w, "smallbudget"):
+		rest := strings.TrimPrefix(w, "smallbudget")
+		parts := strings.SplitN(rest, ":", 2)
+		frac, err := strconv.ParseFloat(parts[0], 64)
+		if err != nil || frac <= 0 || frac > 1 {
+			return cfg, fmt.Errorf("weight %q: smallbudgetF needs F in (0,1] (optional :KiB threshold)", w)
+		}
+		threshold := int64(256 << 10)
+		if len(parts) == 2 {
+			kib, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil || kib <= 0 {
+				return cfg, fmt.Errorf("weight %q: threshold must be positive KiB", w)
+			}
+			threshold = kib << 10
+		}
+		cfg.weightKind = wkHybrid
+		cfg.smallBudgetFrac, cfg.smallThreshold = frac, threshold
+	default:
+		return cfg, fmt.Errorf("weight %q: want requests|bytes|hybrid|hybridcapK|invlog|smallbudgetF[:KiB]", w)
+	}
+	return cfg, nil
+}
+
+func accessWeight(cfg simConfig, accounted int64) uint8 {
 	units := uint64(accounted / weightUnit)
-	switch weight {
-	case "bytes":
+	switch cfg.weightKind {
+	case wkBytes:
 		if units == 0 {
 			return 1
 		}
@@ -341,11 +403,30 @@ func accessWeight(weight string, accounted int64) uint8 {
 			units = 15
 		}
 		return uint8(units)
-	case "hybrid":
+	case wkHybrid, wkHybridCap:
 		if units == 0 {
 			return 1
 		}
 		v := uint64(bits.Len64(units))
+		if cfg.weightKind == wkHybridCap && v > uint64(cfg.weightCap) {
+			v = uint64(cfg.weightCap)
+		}
+		if v > 15 {
+			v = 15
+		}
+		if v == 0 {
+			v = 1
+		}
+		return uint8(v)
+	case wkInvLog:
+		denom := uint64(1)
+		if units > 0 {
+			denom = uint64(bits.Len64(units))
+		}
+		v := uint64(15) / denom
+		if v < 1 {
+			v = 1
+		}
 		if v > 15 {
 			v = 15
 		}
@@ -405,6 +486,10 @@ func trace(class uint8) {
 var pathOf []string
 
 func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []uint8, nFiles int, pinSet map[int32]bool) result {
+	cfg, err := prepareWeight(cfg)
+	if err != nil {
+		panic(err)
+	}
 	nodes := make([]node, nFiles)
 	smallN := cfg.shards
 	largeN := cfg.largeShards
@@ -428,7 +513,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 			q = largeQuota
 		}
 		shards[i].quota = q
-		shards[i].sk = newSketch(perShardBits)
+		shards[i].sk = newSketch(perShardBits, cfg.sketchAgingAdds)
 	}
 	maxEntry := int64(cfg.maxEntryGiB * float64(1<<30))
 	if cfg.maxEntryGiB >= 1e6 {
@@ -443,8 +528,13 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 		hitsByID = make([]int64, nFiles)
 		hitBytesByID = make([]uint64, nFiles)
 	}
-	cfgName := fmt.Sprintf("cap=%.0fG shards=%d weight=%s max=%.2fG bits=%d win=%.2f prot=%.2f sync=%.0fM",
-		cfg.capGiB, totalN, cfg.weight, cfg.maxEntryGiB, cfg.sketchBits, cfg.windowRatio, cfg.protRatio, cfg.syncFillMiB)
+	cfgName := fmt.Sprintf("cap=%.0fG shards=%d weight=%s max=%.2fG bits=%d",
+		cfg.capGiB, totalN, cfg.weight, cfg.maxEntryGiB, cfg.sketchBits)
+	if cfg.sketchAgingAdds != 0 {
+		cfgName += fmt.Sprintf(" aging=%d", cfg.sketchAgingAdds)
+	}
+	cfgName += fmt.Sprintf(" win=%.2f prot=%.2f sync=%.0fM",
+		cfg.windowRatio, cfg.protRatio, cfg.syncFillMiB)
 	if largeN > 0 {
 		cfgName += fmt.Sprintf(" twoTier(small=%d*%.3fG,large=%d*%.2fG)", smallN, float64(smallQuota)/(1<<30), largeN, cfg.largeQuotaGiB)
 	}
@@ -469,7 +559,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 		s := &shards[shardIdx]
 		if n.inCache {
 			// HIT: Touch
-			s.sk.add(fi.h64, accessWeight(cfg.weight, fi.accounted))
+			s.sk.add(fi.h64, accessWeight(cfg, fi.accounted))
 			switch n.seg {
 			case 0: // window
 				s.lists[0].moveToFront(n)
@@ -509,7 +599,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 			continue
 		}
 		// Admit: sketch add then compare if over quota
-		s.sk.add(fi.h64, accessWeight(cfg.weight, fi.accounted))
+		s.sk.add(fi.h64, accessWeight(cfg, fi.accounted))
 		admitted := true
 		if !pinned && s.held()+fi.accounted > s.quota {
 			victim := s.victim()
@@ -518,6 +608,15 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 				if admitted && cfg.sizeMode != "" && cfg.sizeMode != "off" {
 					admitted = sizeAdmitOK(cfg, s, fi, files)
 				}
+			}
+		}
+		// Sim-only small-object admission budget: reserve a share of
+		// the shard quota for entries at or below the size threshold by
+		// capping large-entry bytes at (1-F)*quota.
+		if !pinned && admitted && cfg.smallBudgetFrac > 0 && fi.size > cfg.smallThreshold {
+			largeCap := int64((1 - cfg.smallBudgetFrac) * float64(s.quota))
+			if s.held()-s.smallBytes+fi.accounted > largeCap {
+				admitted = false
 			}
 		}
 		if !admitted {
@@ -545,6 +644,10 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 					break
 				}
 				// evict pressure
+				if v.small {
+					s.smallBytes -= v.accounted
+					v.small = false
+				}
 				s.lists[v.seg].remove(v)
 				v.inCache = false
 				res.evictions++
@@ -568,6 +671,10 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 			n.seg = 0
 			n.prev, n.next = nil, nil
 			n.inCache = true
+			n.small = cfg.smallThreshold > 0 && fi.size <= cfg.smallThreshold
+			if n.small {
+				s.smallBytes += n.accounted
+			}
 			s.lists[0].pushFront(n)
 			windowBudget := int64(float64(s.quota) * cfg.windowRatio)
 			for s.lists[0].bytes > windowBudget && s.lists[0].tail != nil {

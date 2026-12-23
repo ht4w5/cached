@@ -80,14 +80,17 @@ production changes on it.
     make replay REPLAY_DIR=.dev/replay-24h-w2 \
         REPLAY_CONFIGS="40,8,hybrid,4.5,23 ..."       # a tuned sweep
     go test ./scripts/replay/ -run Parity -v          # sim-vs-policy parity
-    go run ./scripts/replay -dir .dev/replay-24h "40,8,hybrid,4.5,23"
+    go run ./scripts/replay -dir .dev/replay-24h "64,8,hybrid,6.25,24,0.01,0.80,4,0,0,off,1048576"
 
 Config specs: `capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
-protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB]]`, with `weight`
-one of `requests|bytes|hybrid` and `maxEntryGiB >= 1e6` meaning
-unlimited. Every RESULT row reports request hit, byte hit, RAM-served
-bytes, fill/evict/reject counters, and final per-shard usage/skew;
-`HOURLY=1` adds hour buckets and `DUMP[=HITS]` the top hit-byte paths.
+protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB[,sizeAdmit
+[,sketchAgingAdds]]]]`, with `weight` one of `requests|bytes|hybrid`
+and `maxEntryGiB >= 1e6` meaning unlimited. `sizeAdmit` is the sim-only
+prototype selector (see below); pass `off` to reach the 12th field,
+`sketchAgingAdds` (0 = legacy width-derived `cells/2` aging). Every
+RESULT row reports request hit, byte hit, RAM-served bytes,
+fill/evict/reject counters, and final per-shard usage/skew; `HOURLY=1`
+adds hour buckets and `DUMP[=HITS]` the top hit-byte paths.
 
 ## Size-aware admission prototypes (methodology)
 
@@ -125,18 +128,42 @@ plus a cap sweep at the candidate profile to expose non-monotonic
 capacity response; a mode that trades one hit rate for the other is not
 a candidate without an explicit SLA naming the sacrificed metric.
 
+## Admission-weight normalization prototypes (methodology)
+
+The sim also carries sim-only admission-weight normalization modes
+(plans/cache-tuning-followups.md item 3); production only supports
+`requests|bytes|hybrid`, and the parity test pins `hybrid`:
+
+- `hybridcapK` — `hybrid` (`1 + floor(log2(size/64KiB))`) capped at K
+  (K 1..15), so large objects stop gaining extra weight past the cap.
+- `invlog` — inverse-size weight `clamp(round(15 / (1 + log2(units))),
+  1, 15)`, favoring small entries.
+- `smallbudgetF[:KiB]` — hybrid weighting plus a small-object admission
+  budget: entries above the threshold (default 256KiB) may occupy at
+  most `(1-F) × shard quota`, reserving `F` of each shard for small
+  entries. Applied on top of the normal admission test; pins still
+  bypass admission as in production.
+
+Sweep each mode against `requests`/`bytes`/`hybrid` on both replay
+windows and a cap sweep. No normalization mode beat `hybrid` on both
+request and byte hit across both windows, so none was promoted; the
+modes stay sim-only for future workload regimes or an explicit SLA.
+Production defaults and ADR-0001 are unchanged.
+
 ## Model fidelity
 
 The simulator mirrors the production policy exactly — including the
-frequency sketch's packed-nibble arithmetic: `sketch.go` packs two 4-bit
-counters per byte, and the even cell's increment reads the whole byte,
-so a nonzero odd neighbor saturates it to 15 in one step. That is
-over-counting only (conservative for admission, mostly masked by
-count-min's min-of-rows), and the sim reproduces it deliberately — the
-parity test fails if either side changes alone. Replays before the sim
-adopted the packed sketch (the original `.dev` scratch tool used one
-byte per cell) measured slightly different hit rates; treat numbers from
-the tracked tool as the baseline.
+frequency sketch's packed 4-bit counters: `sketch.go` packs two
+counters per byte and masks the target nibble before adding, so an
+even-cell increment ignores its odd neighbor. The parity test pins
+this arithmetic against the live package; any mismatch fails the build.
+The nibble-mask fix was evidence-gated on the 24h replay: the old
+unmasked increment polluted ~5.2% of cell writes, changed the stored
+count on ~2.5% of writes, and (via uint8 wrap) could both over- and
+under-count; fixing it shifted the 64 GiB profile by +3.44 pp request
+and +2.25 pp byte hit on the first window, while the second window
+moved -0.06 pp / -0.14 pp. Earlier result tables recorded before this
+fix are superseded.
 
 What the replay approximates by dataset construction — documented
 limitations, not policy differences: access logs carry no mtimes, so

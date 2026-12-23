@@ -174,10 +174,10 @@ Notes that matter:
 2. **`GOMEMLIMIT`** — the Go GC's soft limit, kept ~2GiB above the cap.
 3. **Container memory limit** — the cgroup hard limit: the OOM-kill boundary.
 
-Example for a 40GiB quota:
+Example for a 64GiB quota:
 
 ```
-cache.max_size: 40GiB   <   GOMEMLIMIT=42GiB   <   container limit=48g
+cache.max_size: 64GiB   <   GOMEMLIMIT=66GiB   <   container limit=72g
 ```
 
 GOMEMLIMIT is soft: the GC treats it as a target and may overshoot by up to ~50%
@@ -204,13 +204,15 @@ Several cache knobs interact and should be tuned together:
   Fewer shards raise the largest cacheable object and that worst-case strand; more
   shards lower the skew bound but also lower the per-shard object limit. The
   per-shard accounted/reserved gauges in `/metrics` expose skew.
-- **Sketch width sets accuracy and aging.** `cache.sketch_width_bits` sizes the
-  cache-wide 4-bit frequency sketch (4 rows × `2^bits` counters, packed two per
-  byte → `~2^(bits+1)` bytes total: ~8MiB at the default 22, ~16MiB at 23). Each
-  shard gets `sketch_width_bits - ceil(log2(shards))` bits, minimum 4. Because the
-  sketch halves counters every `cells/2` weighted additions, the per-shard width
-  also controls the aging pace: a wider sketch reduces collisions but ages old
-  popularity more slowly. Tune width with a replay, not memory footprint alone.
+- **Sketch width and aging are separate knobs.** `cache.sketch_width_bits` sizes
+  the cache-wide 4-bit frequency sketch (4 rows × `2^bits` counters, packed two
+  per byte → `~2^(bits+1)` bytes total: ~32MiB at the default 24). Each shard
+  gets `sketch_width_bits - ceil(log2(shards))` bits, minimum 4; width is the
+  collision-accuracy knob. `cache.sketch_aging_adds` (default 1048576) is the
+  per-shard weighted-addition threshold between halvings, decoupling aging from
+  width. Both defaults come from the 64 GiB replay sweep (`bits=24` was the
+  knee); 0 for `sketch_aging_adds` preserves the legacy width-derived `cells/2`
+  pace. Tune with a replay, not memory footprint alone.
 
 ## Admin API
 

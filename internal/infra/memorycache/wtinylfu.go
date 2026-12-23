@@ -21,11 +21,20 @@ const (
 	// DefaultSketchWidthBits sizes the cache-wide sketch: 4 rows ×
 	// 2^bits 4-bit counters packed two per byte, so the total footprint
 	// is ~2^(bits+1) bytes regardless of the shard count (each shard's
-	// sketch is given width_bits - ceil(log2(shards))): ~8MiB at the
-	// default 22, ~16MiB at 23. Width also sets the halving (aging)
-	// pace — cells/2 weighted additions — so widening the sketch reduces
-	// collisions and ages old popularity more slowly at the same time.
-	DefaultSketchWidthBits = 22
+	// sketch is given width_bits - ceil(log2(shards))): ~32MiB at 24.
+	// Width is collision accuracy only: the halving pace is the
+	// separate SketchAgingAdds knob, so widening does not slow aging.
+	DefaultSketchWidthBits = 24
+	// DefaultSketchAgingAdds is the explicit per-shard weighted-addition
+	// threshold between halvings (1 << 20 = 1,048,576). Chosen by the
+	// 64 GiB replay sweep: decoupled from sketch width so width is a
+	// pure collision-accuracy knob; zero keeps the legacy width-derived
+	// cells/2 pace for callers that explicitly opt into it.
+	DefaultSketchAgingAdds uint64 = 1 << 20
+	// MaxSketchAgingAdds bounds the knob so a typo cannot disable aging
+	// for practical purposes.
+	MaxSketchAgingAdds uint64 = 1 << 62
+
 	// MinSketchWidthBits keeps the sketch wide enough to be a sketch at
 	// all; MaxSketchWidthBits keeps a typo from allocating gibibytes.
 	MinSketchWidthBits = 4
@@ -42,7 +51,8 @@ const WeightUnit = 1 << 16
 type retentionOptions struct {
 	windowRatio     float64
 	protectedRatio  float64
-	sketchWidthBits int // effective, per-shard width
+	sketchWidthBits int    // effective, per-shard width
+	sketchAgingAdds uint64 // 0 = legacy cells/2; explicit threshold otherwise
 	weight          domain.AdmissionWeight
 }
 
@@ -54,6 +64,7 @@ func resolveRetention(o Options) (retentionOptions, error) {
 		windowRatio:     o.WindowRatio,
 		protectedRatio:  o.ProtectedRatio,
 		sketchWidthBits: o.SketchWidthBits,
+		sketchAgingAdds: o.SketchAgingAdds,
 		weight:          o.AdmissionWeight,
 	}
 	if ro.windowRatio == 0 {
@@ -71,6 +82,10 @@ func resolveRetention(o Options) (retentionOptions, error) {
 	} else if ro.sketchWidthBits < MinSketchWidthBits || ro.sketchWidthBits > MaxSketchWidthBits {
 		return ro, fmt.Errorf("cache sketch_width_bits must be %d..%d (got %d)",
 			MinSketchWidthBits, MaxSketchWidthBits, o.SketchWidthBits)
+	}
+	if o.SketchAgingAdds > MaxSketchAgingAdds {
+		return ro, fmt.Errorf("cache sketch_aging_adds must be <= %d (got %d)",
+			MaxSketchAgingAdds, o.SketchAgingAdds)
 	}
 	switch ro.weight {
 	case "":
@@ -135,7 +150,7 @@ func newWTinyLFU(quota int64, ro retentionOptions) *wtinylfu {
 	p := &wtinylfu{
 		quota:     quota,
 		weight:    ro.weight,
-		sketch:    newCountMinSketch(ro.sketchWidthBits),
+		sketch:    newCountMinSketch(ro.sketchWidthBits, ro.sketchAgingAdds),
 		window:    list.New(),
 		probation: list.New(),
 		protected: list.New(),
@@ -333,14 +348,14 @@ func (p *wtinylfu) accessWeight(accounted int64) uint8 {
 // per-shard width: each shard sees about 1/shards of the keys, so the
 // per-shard sketches share the configured cell budget — the cache-wide
 // footprint stays ~4 rows × 2^widthBits × 4 bits (~2^(widthBits+1)
-// bytes, 8MiB at 22 and 16MiB at 23) whatever the shard count, instead
+// bytes, 8MiB at 22, 16MiB at 23 and 32MiB at 24) whatever the shard count, instead
 // of multiplying it out.
 //
 // The resulting per-shard width (widthBits - ceil(log2(shards)), at
-// least MinSketchWidthBits) is not only an accuracy knob: a count-min
-// sketch halves its counters every cells/2 weighted additions (see
-// sketch.go), so changing shards or width also changes the aging pace.
-// Tune width with a replay, not memory alone.
+// least MinSketchWidthBits) is collision accuracy only when
+// sketch_aging_adds is explicit; with the legacy zero value, width also
+// moves the aging pace (cells/2 weighted additions). Prefer an explicit
+// aging threshold when replaying width changes.
 func sketchWidthFor(widthBits, shards int) int {
 	if shards <= 1 {
 		return widthBits

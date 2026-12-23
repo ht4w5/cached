@@ -360,6 +360,7 @@ func TestNewRejectsInvalidRetentionOptions(t *testing.T) {
 		{"protected ratio above one", memorycache.Options{Cap: 1 << 20, Shards: 1, ProtectedRatio: 1.5}, "protected_ratio"},
 		{"sketch width too small", memorycache.Options{Cap: 1 << 20, Shards: 1, SketchWidthBits: 3}, "sketch_width_bits"},
 		{"sketch width too large", memorycache.Options{Cap: 1 << 20, Shards: 1, SketchWidthBits: 31}, "sketch_width_bits"},
+		{"sketch aging too large", memorycache.Options{Cap: 1 << 20, Shards: 1, SketchAgingAdds: memorycache.MaxSketchAgingAdds + 1}, "sketch_aging_adds"},
 		{"unknown weight", memorycache.Options{Cap: 1 << 20, Shards: 1, AdmissionWeight: "tonnes"}, "admission_weight"},
 	} {
 		_, err := memorycache.New(tt.opts)

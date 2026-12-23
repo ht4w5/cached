@@ -1,8 +1,8 @@
 # cached — reference deployment, focused on the three-layer memory
 # scheme. Layers, tightest first; example values throughout assume a
-# 40GiB cache quota — size yours the same way:
+# 64GiB cache quota — size yours the same way:
 #
-#   cache.max_size (40GiB)  <  GOMEMLIMIT (42GiB)  <  container limit (48g)
+#   cache.max_size (64GiB)  <  GOMEMLIMIT (66GiB)  <  container limit (72g)
 #
 # The image is a static binary on a scratch/distroless base:
 #   CGO_ENABLED=0 make build
@@ -36,10 +36,10 @@ services:
       # limit, kept ~2GiB above cache.max_size. It is SOFT: the GC
       # treats it as a target and may overshoot by up to ~50% under
       # bursty allocation — which is exactly why layer 3 exists.
-      # (Layer 1, cache.max_size: 40GiB in this example, lives in the
+      # (Layer 1, cache.max_size: 64GiB in this example, lives in the
       # config file: the in-process hard accounting cap, never
       # overridable by any rule, file size, or concurrency.)
-      GOMEMLIMIT: "42GiB"
+      GOMEMLIMIT: "66GiB"
 
     deploy:
       resources:
@@ -47,8 +47,8 @@ services:
           # Layer 3: the cgroup hard limit — the OOM-kill boundary.
           # The headroom above GOMEMLIMIT absorbs the GC's overshoot.
           # Older compose engines: delete this block and use the
-          # top-level `mem_limit: 48g` alternative instead.
-          memory: 48g
+          # top-level `mem_limit: 72g` alternative instead.
+          memory: 72g
 
     # The static binary needs no writable rootfs; the socket dir bind
     # above is the writable exception.

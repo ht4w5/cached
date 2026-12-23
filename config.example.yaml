@@ -66,7 +66,8 @@ admin:
 cache:
   max_size: 1GiB                # HARD CAP on accounted+reserved bytes; never overridable.
                                 # 1GiB is the testing default; production raises it
-                                # (quota 32–48GiB, with GOMEMLIMIT above it).
+                                # (for the 64GiB profile: max_size 64GiB < GOMEMLIMIT 66GiB
+                                # < container limit 72g).
   max_entry_size: 1GiB          # admission cutoff: larger origin files stream (BYPASS)
                                 # and are never stored. Effective max object size is
                                 # min(max_entry_size, max_size/shards - key bytes - 256B
@@ -81,21 +82,24 @@ cache:
   shards: 32                    # fixed partition count; per-shard quota = max_size/shards.
                                 # Path-hash skew can strand at most one shard quota; fewer
                                 # shards raise the largest cacheable object and that skew
-                                # bound (e.g. 32 -> 1.25GiB/shard at 40GiB; 8 -> 5GiB/shard)
+                                # bound (e.g. 32 -> 1.25GiB/shard at 40GiB; 8 -> 8GiB/shard at 64GiB,
+                                # which holds the 6.25GiB max_entry cutoff).
   window_ratio: 0.01            # W-TinyLFU window fraction of each shard's quota: the
                                 # burst absorber all new entries land in
   protected_ratio: 0.80         # main-space split: probation gets the rest; a second
                                 # hit promotes probation -> protected
-  sketch_width_bits: 22         # cache-wide frequency sketch: 4 rows x 2^bits 4-bit
+  sketch_width_bits: 24         # cache-wide frequency sketch: 4 rows x 2^bits 4-bit
                                 # counters, packed two per byte -> ~2^(bits+1) bytes total
-                                # (~8MiB at 22, ~16MiB at 23), shared across shards as
-                                # per-shard width = width_bits - ceil(log2(shards)), min 4.
-                                # Width also sets the halving/aging pace (cells/2 weighted
-                                # additions): wider means fewer collisions but slower aging
+                                # (~32MiB at 24), shared across shards as per-shard width =
+                                # width_bits - ceil(log2(shards)), min 4. Width is collision
+                                # accuracy only; aging is controlled separately below.
+  sketch_aging_adds: 1048576    # weighted-addition threshold between sketch halvings (aging),
+                                # per shard. Explicit value decouples aging from sketch width;
+                                # 0 preserves the legacy width-derived cells/2 pace.
   admission_weight: hybrid      # sketch increment per access: requests | bytes | hybrid.
                                 # hybrid = 1 + log2(size/64KiB): hot large entries rank
-                                # above their request count (default, pending production
-                                # data); bytes ranks purely by traffic
+                                # above their request count; bytes ranks purely by traffic.
+                                # Replay-validated default for mirror workloads
   revalidate_ttl: 0s            # freshness window: 0 = every hit revalidates with a
                                 # cheap origin stat (size+mtime); positive (e.g. 5s) batches the
                                 # stats for very high QPS at the cost of bounded staleness
@@ -124,6 +128,8 @@ cache:
 #   - match: { path_exact: /repo/neverchanges.tar.gz }
 #     cache: always
 #     revalidate: never          # immutable: hits skip all freshness work
+#                                 # (for versioned immutable ISOs, verify each fits one
+#                                 # shard and co-located pins do not exceed shard quota)
 #   - match: { path_prefix: /debian/dists/ }
 #     cache: always
 #     revalidate: 5s             # a per-rule freshness window

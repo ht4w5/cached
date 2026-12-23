@@ -62,6 +62,7 @@ func wantDefaults() Config {
 			WindowRatio:     memorycache.DefaultWindowRatio,
 			ProtectedRatio:  memorycache.DefaultProtectedRatio,
 			SketchWidthBits: memorycache.DefaultSketchWidthBits,
+			SketchAgingAdds: memorycache.DefaultSketchAgingAdds,
 			AdmissionWeight: domain.WeightHybrid,
 			RevalidateTTL:   0, // 0s: every hit revalidates against the origin
 
@@ -687,6 +688,7 @@ cache:
   window_ratio: 0.02
   protected_ratio: 0.75
   sketch_width_bits: 20
+  sketch_aging_adds: 123456
   admission_weight: bytes
 `)
 
@@ -702,6 +704,9 @@ cache:
 	}
 	if cfg.Cache.SketchWidthBits != 20 {
 		t.Errorf("cache sketch width bits = %d, want 20", cfg.Cache.SketchWidthBits)
+	}
+	if cfg.Cache.SketchAgingAdds != 123456 {
+		t.Errorf("cache sketch aging adds = %d, want 123456", cfg.Cache.SketchAgingAdds)
 	}
 	if cfg.Cache.AdmissionWeight != domain.WeightBytes {
 		t.Errorf("cache admission weight = %q, want %q", cfg.Cache.AdmissionWeight, domain.WeightBytes)
@@ -719,8 +724,11 @@ func TestLoadCacheRetentionDefaults(t *testing.T) {
 	if cfg.Cache.ProtectedRatio != 0.80 {
 		t.Errorf("cache protected ratio = %g, want the 0.80 default", cfg.Cache.ProtectedRatio)
 	}
-	if cfg.Cache.SketchWidthBits != 22 {
-		t.Errorf("cache sketch width bits = %d, want the 22 default", cfg.Cache.SketchWidthBits)
+	if cfg.Cache.SketchWidthBits != 24 {
+		t.Errorf("cache sketch width bits = %d, want the 24 default", cfg.Cache.SketchWidthBits)
+	}
+	if cfg.Cache.SketchAgingAdds != 1048576 {
+		t.Errorf("cache sketch aging adds = %d, want the 1048576 default", cfg.Cache.SketchAgingAdds)
 	}
 	if cfg.Cache.AdmissionWeight != domain.WeightHybrid {
 		t.Errorf("cache admission weight = %q, want the %q default", cfg.Cache.AdmissionWeight, domain.WeightHybrid)
@@ -820,6 +828,14 @@ func TestLoadInvalidCacheValuesFailWithKeyNames(t *testing.T) {
 		{
 			"cache:\n  sketch_width_bits: 31\n",
 			`cache.sketch_width_bits: invalid width "31"`,
+		},
+		{
+			"cache:\n  sketch_aging_adds: -1\n",
+			`cache.sketch_aging_adds: invalid threshold "-1"`,
+		},
+		{
+			"cache:\n  sketch_aging_adds: lots\n",
+			`cache.sketch_aging_adds: invalid threshold "lots"`,
 		},
 		{
 			"cache:\n  admission_weight: tonnes\n",

@@ -210,6 +210,7 @@ func driveMemorycache(t *testing.T, cfg simConfig, capBytes, maxEntry int64, fil
 		WindowRatio:     cfg.windowRatio,
 		ProtectedRatio:  cfg.protRatio,
 		SketchWidthBits: cfg.sketchBits,
+		SketchAgingAdds: cfg.sketchAgingAdds,
 		AdmissionWeight: domain.WeightHybrid,
 	})
 	if err != nil {
@@ -290,18 +291,27 @@ func segmentName(seg uint8) string {
 }
 
 func TestParityWithMemorycache(t *testing.T) {
+	for _, aging := range []uint64{0, 200} {
+		t.Run(fmt.Sprintf("aging=%d", aging), func(t *testing.T) {
+			testParityWithMemorycache(t, aging)
+		})
+	}
+}
+
+func testParityWithMemorycache(t *testing.T, sketchAgingAdds uint64) {
 	// Small quotas and a narrow sketch keep every policy path active on
 	// a workload of a few thousand events: spills and demotions run
 	// constantly, admission compares reject, large fills evict many
 	// victims at once, and the sketch halves (ages) several times.
 	cfg := simConfig{
-		capGiB:      0.002, // ~2MiB cap; ~524KiB per shard
-		shards:      4,
-		weight:      "hybrid",
-		sketchBits:  8, // per-shard width 6: aging fires repeatedly
-		windowRatio: 0.01,
-		protRatio:   0.80,
-		syncFillMiB: 4,
+		capGiB:          0.002, // ~2MiB cap; ~524KiB per shard
+		shards:          4,
+		weight:          "hybrid",
+		sketchBits:      8, // per-shard width 6: aging fires repeatedly
+		sketchAgingAdds: sketchAgingAdds,
+		windowRatio:     0.01,
+		protRatio:       0.80,
+		syncFillMiB:     4,
 	}
 	// The sim computes its byte figures from the GiB float; derive the
 	// real cache's inputs with the identical expressions so both sides

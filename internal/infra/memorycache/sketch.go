@@ -9,23 +9,23 @@ package memorycache
 //
 // Aging is periodic halving: every weighted increment counts toward
 // the next halving, and when the additions since the last one reach
-// half the cell count, every counter is halved. At that pace an
-// average cell absorbs ~0.5 additions per cycle, so a key nobody
-// requests decays to zero within a few cycles, while a key still being
-// requested re-accumulates faster than the halving removes — the
-// sketch approximates a sliding window of popularity instead of the
-// all-time counts that saturate a plain LFU. Because the halving pace
-// is cells/2, the configured sketch width (and shard count, via the
-// per-shard width) controls both collision accuracy and how quickly old
-// popularity ages out.
+// the configured aging threshold, every counter is halved. At that
+// pace an average cell absorbs ~0.5 additions per cycle, so a key
+// nobody requests decays to zero within a few cycles, while a key
+// still being requested re-accumulates faster than the halving removes
+// — the sketch approximates a sliding window of popularity instead of
+// the all-time counts that saturate a plain LFU. The aging threshold is
+// an explicit knob (`cache.sketch_aging_adds`, defaulting to the legacy
+// width-derived `2^(width+1)` when zero) decoupled from `width_bits`, so
+// sketch width now controls collision accuracy independently of aging.
 //
 // All methods run under the owning shard's lock; nothing here needs
 // atomics of its own.
 type countMinSketch struct {
-	rows  [4][]byte // packed counters, low nibble = even cell, high = odd
-	mask  uint64    // cells-per-row minus one (a power of two)
-	cells uint64    // total counters across the rows: the halving pace
-	adds  uint64    // weighted additions since the last halving
+	rows      [4][]byte // packed counters, low nibble = even cell, high = odd
+	mask      uint64    // cells-per-row minus one (a power of two)
+	agingAdds uint64    // weighted additions per halving (0 -> cells/2 legacy)
+	adds      uint64    // weighted additions since the last halving
 }
 
 // goldenRatio spreads one hash across the rows: multiplying an odd
@@ -33,11 +33,16 @@ type countMinSketch struct {
 // per row, the standard count-min layout.
 const goldenRatio = 0x9E3779B97F4A7C15
 
-func newCountMinSketch(widthBits int) countMinSketch {
+func newCountMinSketch(widthBits int, agingAdds uint64) countMinSketch {
 	cells := uint64(1) << widthBits
+	if agingAdds == 0 {
+		// Legacy width-derived pace: width also moved the aging
+		// threshold (cells/2 = 2^width+1 weighted additions).
+		agingAdds = (cells * 4) / 2
+	}
 	s := countMinSketch{
-		mask:  cells - 1,
-		cells: cells * 4,
+		mask:      cells - 1,
+		agingAdds: agingAdds,
 	}
 	for i := range s.rows {
 		s.rows[i] = make([]byte, cells/2)
@@ -53,14 +58,17 @@ func (s *countMinSketch) add(key string, inc uint8) {
 		idx := (h + r*goldenRatio) & s.mask
 		b := &s.rows[r][idx>>1]
 		shift := (idx & 1) * 4
-		v := (*b >> shift) + inc
+		// Mask the target nibble before adding: the other half of
+		// the byte belongs to the neighboring cell and must not leak
+		// into this cell's increment (even at shift 0).
+		v := ((*b >> shift) & 0x0F) + inc
 		if v > 0x0F {
 			v = 0x0F
 		}
 		*b = (*b &^ (0x0F << shift)) | (v << shift)
 	}
 	s.adds += uint64(inc)
-	if s.adds >= s.cells/2 {
+	if s.adds >= s.agingAdds {
 		s.halve()
 		s.adds = 0
 	}

@@ -23,3 +23,10 @@ Consequences: under pressure a background fill may be silently dropped — the e
 This is deliberate: the client already received a streamed copy, so correctness is unaffected while the
 cap invariant stays absolute. A periodic reconcile sweep (drift) and an opt-in checksum sweep on its own
 slower cadence backstop accounting and integrity at runtime.
+
+Variable per-shard quotas (two-tier large/small pools) were evaluated against the 24h replay and
+rejected: uniform per-shard quotas outperformed both fixed-pool variants at 40GiB and 64GiB
+(`.dev/replay-24h/results-var*.tsv`, local evidence), while variable quotas add lookup routing,
+capacity stranding, and per-shard policy sizing. Uniform quotas remain unless an explicit
+oversized-object requirement later justifies the complexity; objects above one shard quota stream
+`BYPASS`.
