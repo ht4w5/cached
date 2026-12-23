@@ -88,6 +88,27 @@ Responses carry `Last-Modified`, `ETag` (size-mtime), `Accept-Ranges`, and
 `Cached-Status`, so package managers' conditional requests (`If-Modified-Since` →
 `304`) and resumed downloads (`Range`) work unmodified.
 
+## Local manual instance
+
+For manual testing and debugging, run:
+
+```bash
+scripts/dev.sh
+```
+
+The script builds `bin/cached`, regenerates a deterministic fixture tree under
+`.dev/root/`, writes `.dev/config.yaml`, validates it with `--check-config`, and
+prints a cheat sheet of `curl` commands before running `cached` in the foreground
+with console debug logs (Ctrl-C to stop). The generated config enables the admin
+API and metrics on loopback, h2c, html autoindex, rules across all matcher/aspect
+families, integrity sweeps, and an origin large enough to exercise eviction.
+
+Every run regenerates the fixture and config and starts with an empty cache.
+Optional environment overrides: `DEV_SERVER_ADDR` (default `127.0.0.1:8080`),
+`DEV_ADMIN_ADDR` (default `127.0.0.1:9090`), and `DEV_AUTOINDEX`
+(`html|json|off`). Both addresses must stay on loopback; the admin listener has
+no authentication.
+
 ## Configuration
 
 Every shipped knob is documented with its default in

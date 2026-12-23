@@ -13,8 +13,14 @@ DIRTY   ?= $(shell if ! git rev-parse --git-dir >/dev/null 2>&1; then echo unkno
 LDFLAGS := -X '$(IDENT).version=$(VERSION)' -X '$(IDENT).commit=$(COMMIT)' \
 	-X '$(IDENT).buildDate=$(DATE)' -X '$(IDENT).dirtyFlag=$(DIRTY)'
 
-.PHONY: build
+.PHONY: build e2e dev
 
 build:
 	mkdir -p $(dir $(BINARY))
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/cached
+
+e2e:
+	scripts/e2e.sh
+
+dev:
+	scripts/dev.sh
