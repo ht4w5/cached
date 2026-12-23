@@ -103,19 +103,16 @@ func (s *FileServer) serveListingEntry(name, urlPath, key string, entry *domain.
 
 // revalidateListing guards one cached listing against its directory:
 // a cheap stat compares the directory's mtime against the entry's
-// (add/remove bumps it). The window logic is the file path's — the
-// matched rule's `revalidate:` aspect, else the global TTL; `never`
-// skips even the directory stat, freezing listing freshness (the
-// operator's contract: an immutable tree stays immutable).
+// (add/remove bumps it). The window logic is the file path's
+// (windowFresh, fileserver.go — the matched rule's `revalidate:`
+// aspect, else the global TTL); `never` skips even the directory
+// stat, freezing listing freshness (the operator's contract: an
+// immutable tree stays immutable).
 func (s *FileServer) revalidateListing(name string, entry *domain.Entry, aspects domain.Aspects) (bool, error) {
 	if aspects.Revalidate.Never {
 		return true, nil
 	}
-	ttl := s.revalidateTTL
-	if aspects.Revalidate.Set {
-		ttl = aspects.Revalidate.Window
-	}
-	if ttl > 0 && time.Since(entry.ValidatedAt()) < ttl {
+	if s.windowFresh(aspects, entry) {
 		return true, nil
 	}
 	st, err := s.src.Stat(name)
