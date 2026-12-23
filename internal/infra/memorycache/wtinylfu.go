@@ -84,8 +84,8 @@ func resolveRetention(o Options) (retentionOptions, error) {
 			MinSketchWidthBits, MaxSketchWidthBits, o.SketchWidthBits)
 	}
 	if o.SketchAgingAdds > MaxSketchAgingAdds {
-		return ro, fmt.Errorf("cache sketch_aging_adds must be <= %d (got %d)",
-			MaxSketchAgingAdds, o.SketchAgingAdds)
+		return ro, fmt.Errorf("cache.sketch_aging_adds: invalid threshold %d (want 0..%d; 0 = legacy width-derived cells/2)",
+			o.SketchAgingAdds, MaxSketchAgingAdds)
 	}
 	switch ro.weight {
 	case "":
@@ -192,7 +192,7 @@ func (p *wtinylfu) greedyDensityAdmit(key string, accounted int64) bool {
 
 	var victimVal, victimBytes float64
 	evicted := int64(0)
-	saw := false
+	anyVictim := false
 	done := false
 	visit := func(l *list.List) {
 		for el := l.Back(); el != nil && !done; el = el.Prev() {
@@ -205,7 +205,7 @@ func (p *wtinylfu) greedyDensityAdmit(key string, accounted int64) bool {
 			if n == nil {
 				continue
 			}
-			saw = true
+			anyVictim = true
 			evicted += n.accounted
 			victimVal += float64(p.sketch.estimate(e.Key)) * float64(e.Size)
 			victimBytes += float64(n.accounted)
@@ -218,7 +218,7 @@ func (p *wtinylfu) greedyDensityAdmit(key string, accounted int64) bool {
 	if !done {
 		visit(p.protected)
 	}
-	if !saw {
+	if !anyVictim {
 		return true // nothing stored to evict; reserve will cap-refuse
 	}
 	if victimBytes <= 0 || accounted <= 0 {

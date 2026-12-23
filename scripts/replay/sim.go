@@ -112,16 +112,62 @@ type sketch struct {
 	mask      uint64    // cells-per-row minus one (a power of two)
 	agingAdds uint64    // weighted additions per halving
 	adds      uint64    // weighted additions since the last halving
+
+	// buggy holds a parallel sketch updated with the pre-fix unmasked
+	// nibble increment when audit is enabled (-sketch-audit); nil otherwise.
+	buggy [4][]byte
+	audit *sketchAudit
 }
 
-func newSketch(widthBits int, agingAdds uint64) sketch {
+// sketchAudit accumulates the comparison between the fixed masked sketch
+// and the legacy unmasked nibble increment over one replay config.
+type sketchAudit struct {
+	writes     uint64 // total cell writes across the four rows
+	evenWrites uint64 // writes targeting an even cell (low nibble)
+	polluted   uint64 // even-cell writes whose odd byte-neighbor was nonzero
+	wraps      uint64 // even-cell additions that wrapped uint8 in the old add
+	checks     uint64 // estimate comparisons between the two sketches
+	diffs      uint64 // comparisons where buggy != masked
+	over       uint64 // buggy > masked
+	under      uint64 // buggy < masked
+	maxDiff    uint8
+}
+
+// recordWrite updates one legacy unmasked nibble and records whether the
+// write was polluted by a nonzero odd neighbor (or wrapped uint8 like the
+// old byte addition did). shift == 0 is the even cell.
+func (a *sketchAudit) recordWrite(b *byte, shift uint, inc uint8) {
+	a.writes++
+	if shift == 0 {
+		a.evenWrites++
+		old := *b
+		if old>>4 != 0 {
+			a.polluted++
+		}
+		if uint16(old)+uint16(inc) > 0xFF {
+			a.wraps++
+		}
+	}
+	// Legacy pre-mask arithmetic: read the whole shifted byte (so an even
+	// cell includes its odd neighbor) and add in uint8 before saturating.
+	v := (*b >> shift) + inc
+	if v > 0x0F {
+		v = 0x0F
+	}
+	*b = (*b &^ (0x0F << shift)) | (v << shift)
+}
+
+func newSketch(widthBits int, agingAdds uint64, audit *sketchAudit) sketch {
 	cells := uint64(1) << uint(widthBits)
 	if agingAdds == 0 {
 		agingAdds = (cells * 4) / 2
 	}
-	s := sketch{mask: cells - 1, agingAdds: agingAdds}
+	s := sketch{mask: cells - 1, agingAdds: agingAdds, audit: audit}
 	for i := range s.rows {
 		s.rows[i] = make([]byte, cells/2)
+		if audit != nil {
+			s.buggy[i] = make([]byte, cells/2)
+		}
 	}
 	return s
 }
@@ -139,6 +185,9 @@ func (s *sketch) add(h uint64, inc uint8) {
 			v = 0x0F
 		}
 		*b = (*b &^ (0x0F << shift)) | (v << shift)
+		if s.audit != nil {
+			s.audit.recordWrite(&s.buggy[r][idx>>1], uint(shift), inc)
+		}
 	}
 	s.adds += uint64(inc)
 	if s.adds >= s.agingAdds {
@@ -156,17 +205,50 @@ func (s *sketch) estimate(h uint64) uint8 {
 			est = v
 		}
 	}
+	if s.audit != nil {
+		buggy := uint8(0x0F)
+		for r := uint64(0); r < 4; r++ {
+			idx := (h + r*goldenRatio) & s.mask
+			v := (s.buggy[r][idx>>1] >> ((idx & 1) * 4)) & 0x0F
+			if v < buggy {
+				buggy = v
+			}
+		}
+		s.audit.checks++
+		if buggy != est {
+			s.audit.diffs++
+			if buggy > est {
+				s.audit.over++
+			} else {
+				s.audit.under++
+			}
+			d := buggy - est
+			if est > buggy {
+				d = est - buggy
+			}
+			if d > s.audit.maxDiff {
+				s.audit.maxDiff = d
+			}
+		}
+	}
 	return est
+}
+
+func halveRows(rows *[4][]byte) {
+	for _, row := range rows {
+		for i, b := range row {
+			row[i] = (b >> 1) & 0x77
+		}
+	}
 }
 
 // halve halves every counter, rounding down: yesterday's popularity
 // ages out. Both nibbles shift toward zero; the mask drops the bit
 // that leaks across the nibble boundary.
 func (s *sketch) halve() {
-	for _, row := range s.rows {
-		for i, b := range row {
-			row[i] = (b >> 1) & 0x77
-		}
+	halveRows(&s.rows)
+	if s.audit != nil {
+		halveRows(&s.buggy)
 	}
 }
 
@@ -217,15 +299,16 @@ func (s *shard) peekVictims(need int64, visit func(v *node, seg uint8) bool) {
 }
 
 // sizeAdmitOK applies the size-aware admission prototype on top of the
-// production single-victim compare, which has already passed — the
-// guards are additional constraints, never looser than production.
-// Sim-only (plans/24h-replay-tuning.md item 3); the production policy
-// has none of this, and adopting a mode requires replay evidence plus
+// production greedy byte-density admission test (or the sim's explicit
+// off/greedyval mode), which has already passed — the guards are
+// additional constraints, never looser than production. Sim-only
+// (plans/24h-replay-tuning.md item 3); production admission has none of
+// these size guards, and adopting a mode requires replay evidence plus
 // an ADR-0001 pass first.
 func sizeAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
 	candEst := s.sk.estimate(fi.h64)
 	switch cfg.sizeMode {
-	case "hot":
+	case sizeAdmissionHot:
 		// Don't evict anyone hotter than the candidate: beat the max
 		// estimate over the whole eviction set the fill would cause.
 		maxEst := uint8(0)
@@ -236,14 +319,14 @@ func sizeAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
 			return true
 		})
 		return candEst > maxEst
-	case "th":
+	case sizeAdmissionTh:
 		// Candidates above a fraction of the shard quota must also
 		// have proven themselves: a minimum sketch estimate.
 		if fi.accounted > int64(cfg.sizeFrac*float64(s.quota)) {
 			return candEst >= cfg.sizeThresh
 		}
 		return true
-	case "prot":
+	case sizeAdmissionProt:
 		// Protected entries are the proven ones: an oversized
 		// candidate may not demote any of them.
 		if fi.accounted > int64(cfg.sizeFrac*float64(s.quota)) {
@@ -283,9 +366,9 @@ func greedyAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool
 		return true // nothing stored to evict; reserve will cap-refuse
 	}
 	switch cfg.greedyMode {
-	case "greedyval":
+	case greedyVal:
 		return candVal > victimVal
-	case "greedydensity":
+	case greedyProduction:
 		if victimBytes <= 0 || fi.accounted <= 0 {
 			return true
 		}
@@ -293,6 +376,24 @@ func greedyAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool
 	}
 	return true
 }
+
+// Admission-mode selectors (simConfig parsing and the replay tests).
+type greedyMode string
+
+const (
+	greedyProduction greedyMode = "greedydensity"
+	greedyOff        greedyMode = "off"
+	greedyVal        greedyMode = "greedyval"
+)
+
+type sizeAdmissionMode string
+
+const (
+	sizeAdmissionOff  sizeAdmissionMode = "" // zero value; spec "off" normalizes here
+	sizeAdmissionHot  sizeAdmissionMode = "hot"
+	sizeAdmissionTh   sizeAdmissionMode = "th"
+	sizeAdmissionProt sizeAdmissionMode = "prot"
+)
 
 type simConfig struct {
 	capGiB          float64
@@ -316,17 +417,20 @@ type simConfig struct {
 
 	// Size-aware admission prototype (plans/24h-replay-tuning.md
 	// item 3): sim-only, NOT in the production policy. The zero value
-	// (and "off") is the production single-victim compare, which is
-	// what parity_test.go pins against memorycache.
-	sizeMode   string  // "" (off) | "hot" | "th" | "prot"
-	sizeFrac   float64 // th/prot: candidates above this fraction of the shard quota
-	sizeThresh uint8   // th: minimum sketch estimate for such candidates
-	sizeSpec   string  // original spec text, for the result label
+	// (and "off") adds no size guard; production admission itself is
+	// greedy byte-density, which parity_test.go pins against memorycache.
+	sizeMode   sizeAdmissionMode // off (zero) | hot | th | prot
+	sizeFrac   float64           // th/prot: candidates above this fraction of the shard quota
+	sizeThresh uint8             // th: minimum sketch estimate for such candidates
+	sizeSpec   string            // original spec text, for the result label
 
-	// Greedy byte-density admission prototypes (greedydensity is now the
-	// production policy; off replays the legacy single-victim compare;
-	// greedyval stays sim-only).
-	greedyMode string // "" (production greedydensity) | off | greedyval | greedydensity
+	// Greedy byte-density admission (production policy; off replays the
+	// legacy single-victim compare; greedyval stays sim-only).
+	greedyMode greedyMode // "" defaults to production greedydensity at run start
+
+	// auditSketch enables the parallel legacy-unmasked sketch audit
+	// (-sketch-audit) and prints an AUDIT row per config.
+	auditSketch bool
 }
 
 type result struct {
@@ -352,6 +456,7 @@ type result struct {
 	hourHit           [24]int64
 	hourHitBytes      [24]uint64
 	hourBody          [24]uint64
+	sketchAudit       *sketchAudit
 }
 
 // hash64s mirrors memorycache.hash64 exactly (the sketch's cell
@@ -528,7 +633,11 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 		panic(err)
 	}
 	if cfg.greedyMode == "" {
-		cfg.greedyMode = "greedydensity"
+		cfg.greedyMode = greedyProduction
+	}
+	var audit *sketchAudit
+	if cfg.auditSketch {
+		audit = &sketchAudit{}
 	}
 	nodes := make([]node, nFiles)
 	smallN := cfg.shards
@@ -553,7 +662,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 			q = largeQuota
 		}
 		shards[i].quota = q
-		shards[i].sk = newSketch(perShardBits, cfg.sketchAgingAdds)
+		shards[i].sk = newSketch(perShardBits, cfg.sketchAgingAdds, audit)
 	}
 	maxEntry := int64(cfg.maxEntryGiB * float64(1<<30))
 	if cfg.maxEntryGiB >= 1e6 {
@@ -578,13 +687,11 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 	if largeN > 0 {
 		cfgName += fmt.Sprintf(" twoTier(small=%d*%.3fG,large=%d*%.2fG)", smallN, float64(smallQuota)/(1<<30), largeN, cfg.largeQuotaGiB)
 	}
-	if cfg.sizeMode != "" && cfg.sizeMode != "off" {
+	if cfg.sizeMode != sizeAdmissionOff {
 		cfgName += fmt.Sprintf(" sizeAdmit=%s", cfg.sizeSpec)
 	}
-	if cfg.greedyMode != "" {
-		cfgName += fmt.Sprintf(" greedy=%s", cfg.greedyMode)
-	}
-	res := result{cfgName: cfgName}
+	cfgName += fmt.Sprintf(" greedy=%s", cfg.greedyMode)
+	res := result{cfgName: cfgName, sketchAudit: audit}
 
 	for ei, id := range ids {
 		fi := &files[id]
@@ -645,7 +752,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 		s.sk.add(fi.h64, accessWeight(cfg, fi.accounted))
 		admitted := true
 		if !pinned && s.held()+fi.accounted > s.quota {
-			if cfg.greedyMode != "" && cfg.greedyMode != "off" {
+			if cfg.greedyMode != greedyOff {
 				admitted = greedyAdmitOK(cfg, s, fi, files)
 			} else {
 				victim := s.victim()
@@ -653,7 +760,7 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 					admitted = s.sk.estimate(fi.h64) > s.sk.estimate(files[victim.id].h64)
 				}
 			}
-			if admitted && cfg.sizeMode != "" && cfg.sizeMode != "off" {
+			if admitted && cfg.sizeMode != sizeAdmissionOff {
 				admitted = sizeAdmitOK(cfg, s, fi, files)
 			}
 		}

@@ -81,6 +81,15 @@ production changes on it.
         REPLAY_CONFIGS="40,8,hybrid,4.5,23 ..."       # a tuned sweep
     go test ./scripts/replay/ -run Parity -v          # sim-vs-policy parity
     go run ./scripts/replay -dir .dev/replay-24h "64,8,bytes,6.25,23,0.01,0.80,4,0,0,off,1048576,greedydensity"
+    go run ./scripts/replay -dir .dev/replay-24h -sketch-audit "64,8,bytes,6.25,23,0.01,0.80,4,0,0,off,1048576,greedydensity"
+
+`-sketch-audit` replays each config with a parallel legacy unmasked
+sketch and prints one `AUDIT` row per config after `RESULT`: total and
+even-cell writes, polluted even-cell writes (odd neighbor nonzero) with
+percentage, uint8 wraps, estimate checks, differing estimates with
+percentage, over/under counts, and max estimate difference. It reproduces
+the nibble-mask evidence gate over any dataset without changing the
+policy replay.
 
 Config specs: `capGiB,shards,weight,maxEntryGiB,sketchBits` followed by
 optional positional fields in order: `windowRatio`, `protectedRatio`,
@@ -99,8 +108,9 @@ bytes, fill/evict/reject counters, and final per-shard usage/skew;
 
 The tool implements the three guard families of
 `plans/24h-replay-tuning.md` item 3 as sim-only modes (the optional
-11th spec field); the production policy is always `off`, which the
-parity test pins against `internal/infra/memorycache`:
+11th spec field); production admission has none of these size guards
+(it is greedy byte-density), pinned against `internal/infra/memorycache`
+by the parity test:
 
 - `hot` — a candidate must beat the max sketch estimate over the whole
   eviction set it would cause.
@@ -138,8 +148,11 @@ candidate against the **full eviction set** a fill would displace, not just
 the first segment-tail victim. For each victim the simulator sums
 `estimate(key) × origin_size` and its accounted bytes; a pressured fill is
 admitted when the candidate's estimated byte value per accounted cache byte
-exceeds the eviction set's weighted average. The replay mirrors this exactly
-and the parity test pins it.
+exceeds the eviction set's weighted average. The replay mirrors this exactly, and the parity test pins it under
+both the production-default `bytes` weight and the `hybrid` fallback;
+`TestParityGreedyDensityDistinguishesLegacy` adds a fixture where the
+greedy and legacy single-victim decisions diverge, so parity cannot pass
+on a workload that does not exercise the difference.
 
 - `greedydensity` (default, production): density comparison above.
 - `off` (sim-only negative control): legacy single-victim estimate compare.
@@ -185,7 +198,8 @@ count on ~2.5% of writes, and (via uint8 wrap) could both over- and
 under-count; fixing it shifted the 64 GiB profile by +3.44 pp request
 and +2.25 pp byte hit on the first window, while the second window
 moved -0.06 pp / -0.14 pp. Earlier result tables recorded before this
-fix are superseded.
+fix are superseded; `-sketch-audit` reproduces the gate's polluted-write
+and estimate-difference measurements over a dataset.
 
 What the replay approximates by dataset construction — documented
 limitations, not policy differences: access logs carry no mtimes, so

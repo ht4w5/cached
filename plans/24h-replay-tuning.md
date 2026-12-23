@@ -58,6 +58,10 @@ tracked repository. This file holds only the general plan and follow-up work.
     already performs size-awareness at the rule-layer seam, before admission. The modes stay
     in the tool for future regime shifts (a small-file SLA, an anti-abuse/policy change that
     alters the large-object mix), to be re-swept on a fresh window.
+  - **Superseded later:** this negative result applied to the three size-aware guard families
+    above. `plans/cache-tuning-followups.md` then adopted a different change — greedy
+    byte-density admission over the full eviction set with default `bytes` weight
+    (`cedaf59`) — and updated ADR-0001; the size-aware guards remain sim-only.
 
 - [x] **Sketch increment nibble mask (production follow-up, evidence-gated).**
   - Done. Audit on the two 24h windows showed ~5.2% of cell writes had a nonzero odd neighbor and
@@ -80,6 +84,14 @@ tracked repository. This file holds only the general plan and follow-up work.
     `requests`/`bytes`/`hybrid` on both 24h windows plus cap sweeps
     (`results-weights-*.tsv`, local). None beat the later greedy byte-density baseline; production
     weight became `bytes` (with `requests`/`hybrid` kept as fallbacks) under that policy.
+
+- [x] **Adopt greedy byte-density admission with `bytes` weight (production).**
+  - Done in `cedaf59`: greedy byte-density over the full eviction set won on both request and
+    byte hit on both 24h windows at the 64G profile (window 1 75.69% byte / 37.80% request;
+    window 2 56.35% / 23.62%, cap-failure free; local `results-*.tsv`), so
+    `domain.WeightBytes` became the default (`requests`/`hybrid` fallbacks) and ADR-0001 +
+    docs were updated. The size-aware guard families of `plans/replay-tooling-and-size-admission.md`
+    item 3 remain sim-only; that item's earlier negative result covered those guards only.
 
 - [x] **Choose and validate the production tuning profile locally before rollout.**
   - Done locally: profile `64G / 8 shards / 6.25GiB max_entry / bytes / greedy byte-density

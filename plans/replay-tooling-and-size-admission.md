@@ -11,6 +11,12 @@ Confirmed scope decisions:
 - Parity test oracle is the live `memorycache.Cache` (no checked-in golden traces).
 - `make replay` default configs stay generic; site-tuned profiles remain local-only.
 
+*Superseded later:* this slice kept production `wtinylfu.Admit` / ADR-0001 / defaults
+unchanged (the scope gate below); `plans/cache-tuning-followups.md` subsequently
+adopted greedy byte-density admission over the full eviction set + `bytes` default
+weight (`cedaf59`) and updated ADR-0001. The size-aware guard modes here stay
+sim-only.
+
 ## Context
 
 The 24h replay ran from a local scratch simulator (`.dev/replay-24h/sim.go`, gitignored)

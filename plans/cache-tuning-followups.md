@@ -22,10 +22,10 @@ tool, methodology docs, policy/ADR text, and generic config/docs are committed.
 ## Approach
 
 ### 1. Sketch increment nibble mask (evidence-gated)
-- First measure, don't change production: add a sim-only audit mode (flag/env in
-  `scripts/replay`) that counts even-cell increments polluted by a nonzero odd nibble and
-  compares the buggy estimate against the masked estimate over the real event stream.
-  Run it on the existing 24h dataset and a fresh window.
+- First measure, don't change production: add a sim-only audit mode (`scripts/replay
+  -sketch-audit`, documented in `docs/replay.md`) that counts even-cell increments polluted
+  by a nonzero odd nibble and compares the buggy estimate against the masked estimate over
+  the real event stream. Run it on the existing 24h dataset and a fresh window.
 - Adoption criterion: fix in `internal/infra/memorycache/sketch.go` (mask the nibble before
   adding: `((*b >> shift) & 0x0F) + inc`) **only if** the replay hit-rate shift is material
   (>0.5 pp on request or byte hit) or the audit shows frequent estimate saturation.
@@ -130,8 +130,8 @@ tool, methodology docs, policy/ADR text, and generic config/docs are committed.
 
 ## Steps
 
-- [x] **1a.** Add sim-only sketch audit mode; run on 24h data and fresh window; record
-  nibble-pollution frequency and estimate inflation.
+- [x] **1a.** Add sim-only sketch audit mode (`scripts/replay -sketch-audit`); run on
+  24h data and fresh window; record nibble-pollution frequency and estimate inflation.
 - [x] **1b.** Decide by the >0.5 pp / frequent-saturation criterion; if adopted, fix
   `sketch.go` + `sim.go` together, add nibble-isolation unit test, re-baseline matrix, update
   ADR-0001 + `docs/replay.md`. If not, document and stop.

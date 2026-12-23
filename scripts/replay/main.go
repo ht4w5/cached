@@ -36,6 +36,11 @@
 // (hours relative to the first event); DUMP[=HITS] prints the top
 // hit-byte (or hit-count) paths.
 //
+// Flag -sketch-audit replays each config with a parallel legacy
+// unmasked sketch and prints one AUDIT line per config: polluted
+// even-cell writes / total writes, uint8 wrap count, and estimate
+// comparisons (buggy vs masked) with over/under counts and max diff.
+//
 // Usage: go run ./scripts/replay -dir .dev/replay-24h "40,8,hybrid,4.5,23"
 //
 // The core (sim.go) is kept behavior-identical to
@@ -112,26 +117,40 @@ func parseConfig(spec string) (simConfig, error) {
 		}
 	}
 	if len(parts) > 12 {
-		switch parts[12] {
-		case "", "off", "greedyval", "greedydensity":
-			c.greedyMode = parts[12]
-		default:
-			return c, fmt.Errorf("greedy mode %q must be off|greedyval|greedydensity", parts[12])
+		mode, err := parseGreedyMode(parts[12])
+		if err != nil {
+			return c, err
 		}
+		c.greedyMode = mode
 	}
 	return prepareWeight(c)
+}
+
+// parseGreedyMode is the single parse/validate point for the optional
+// 13th config field; empty means the production default.
+func parseGreedyMode(s string) (greedyMode, error) {
+	switch s {
+	case "", string(greedyProduction):
+		return greedyProduction, nil
+	case string(greedyOff):
+		return greedyOff, nil
+	case string(greedyVal):
+		return greedyVal, nil
+	}
+	return "", fmt.Errorf("greedy mode %q must be off|greedyval|greedydensity", s)
 }
 
 // parseSizeMode parses the optional 11th config field: the size-aware
 // admission prototype selector (plans/24h-replay-tuning.md item 3).
 // Sim-only — the production policy is always "off".
 func parseSizeMode(spec string, c *simConfig) error {
+	c.sizeMode = sizeAdmissionOff
 	c.sizeSpec = spec
 	switch {
 	case spec == "" || spec == "off":
 		return nil
 	case spec == "hot":
-		c.sizeMode = "hot"
+		c.sizeMode = sizeAdmissionHot
 		return nil
 	case strings.HasPrefix(spec, "th"):
 		ff := strings.Split(strings.TrimPrefix(spec, "th"), ":")
@@ -146,14 +165,14 @@ func parseSizeMode(spec string, c *simConfig) error {
 		if err != nil || t < 1 || t > 15 {
 			return fmt.Errorf("size-admit %q: threshold must be 1..15 (sketch estimates saturate at 15)", spec)
 		}
-		c.sizeMode, c.sizeFrac, c.sizeThresh = "th", frac, uint8(t)
+		c.sizeMode, c.sizeFrac, c.sizeThresh = sizeAdmissionTh, frac, uint8(t)
 		return nil
 	case strings.HasPrefix(spec, "prot"):
 		frac, err := strconv.ParseFloat(strings.TrimPrefix(spec, "prot"), 64)
 		if err != nil || frac <= 0 || frac > 1 {
 			return fmt.Errorf("size-admit %q: fraction must be in (0,1] (e.g. prot0.25)", spec)
 		}
-		c.sizeMode, c.sizeFrac = "prot", frac
+		c.sizeMode, c.sizeFrac = sizeAdmissionProt, frac
 		return nil
 	}
 	return fmt.Errorf("size-admit %q must be off|hot|thF:T|protF", spec)
@@ -172,6 +191,7 @@ func main() {
 	dir := flag.String("dir", ".", "directory containing files-24h.tsv.gz and events.tsv.gz")
 	pin := flag.String("pin", "", "pipe-separated exact paths treated as cache: always")
 	skipPrefix := flag.String("skip-prefix", "", "skip events whose path starts with this prefix")
+	sketchAudit := flag.Bool("sketch-audit", false, "replay a parallel legacy unmasked sketch and print per-config AUDIT rows")
 	flag.Parse()
 	pinSet := map[int32]bool{}
 	pinPaths := strings.Split(*pin, "|")
@@ -182,6 +202,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
+		c.auditSketch = *sketchAudit
 		configs = append(configs, c)
 	}
 	if len(configs) == 0 {
@@ -189,6 +210,7 @@ func main() {
 			capGiB: 64, shards: 8, weight: "bytes", maxEntryGiB: 6.25,
 			sketchBits: 23, sketchAgingAdds: memorycache.DefaultSketchAgingAdds,
 			windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4,
+			auditSketch: *sketchAudit,
 		})
 	}
 
@@ -343,6 +365,18 @@ func printResult(cfg simConfig, r result) {
 			}
 			fmt.Printf("HOUR\t%02d\treq=%d\thit=%.2f%%\tbody=%.2fGB\thitBytes=%.2f%%\n", h, r.hourReq[h], 100*float64(r.hourHit[h])/float64(r.hourReq[h]), float64(r.hourBody[h])/(1<<30), 100*float64(r.hourHitBytes[h])/float64(maxu(r.hourBody[h], 1)))
 		}
+	}
+	if a := r.sketchAudit; a != nil {
+		pollutedPct, diffPct := 0.0, 0.0
+		if a.writes > 0 {
+			pollutedPct = 100 * float64(a.polluted) / float64(a.writes)
+		}
+		if a.checks > 0 {
+			diffPct = 100 * float64(a.diffs) / float64(a.checks)
+		}
+		fmt.Printf("AUDIT\t%s\twrites=%d\teven=%d\tpolluted=%d\tpollutedPct=%.4f%%\twraps=%d\testChecks=%d\testDiffs=%d\testDiffPct=%.4f%%\tover=%d\tunder=%d\tmaxDiff=%d\n",
+			r.cfgName, a.writes, a.evenWrites, a.polluted, pollutedPct, a.wraps,
+			a.checks, a.diffs, diffPct, a.over, a.under, a.maxDiff)
 	}
 }
 

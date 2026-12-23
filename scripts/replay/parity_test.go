@@ -202,6 +202,17 @@ func driveSim(cfg simConfig, files []synthFile, events []int32) (classes []uint8
 // cache seam: Lookup on every request, the max_entry gate before Fill
 // (the rule layer's job in the real system), Fill for candidates, and
 // FillAlways for pinned paths.
+func realAdmissionWeight(w string) domain.AdmissionWeight {
+	switch w {
+	case "requests":
+		return domain.WeightRequests
+	case "bytes":
+		return domain.WeightBytes
+	default:
+		return domain.WeightHybrid
+	}
+}
+
 func driveMemorycache(t *testing.T, cfg simConfig, capBytes, maxEntry int64, files []synthFile, events []int32) (classes []uint8, resident map[string]string, shardHeld []int64, evictions int64) {
 	t.Helper()
 	c, err := memorycache.New(memorycache.Options{
@@ -211,7 +222,7 @@ func driveMemorycache(t *testing.T, cfg simConfig, capBytes, maxEntry int64, fil
 		ProtectedRatio:  cfg.protRatio,
 		SketchWidthBits: cfg.sketchBits,
 		SketchAgingAdds: cfg.sketchAgingAdds,
-		AdmissionWeight: domain.WeightHybrid,
+		AdmissionWeight: realAdmissionWeight(cfg.weight),
 	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
@@ -291,14 +302,16 @@ func segmentName(seg uint8) string {
 }
 
 func TestParityWithMemorycache(t *testing.T) {
-	for _, aging := range []uint64{0, 200} {
-		t.Run(fmt.Sprintf("aging=%d", aging), func(t *testing.T) {
-			testParityWithMemorycache(t, aging)
-		})
+	for _, weight := range []string{"bytes", "hybrid"} {
+		for _, aging := range []uint64{0, 200} {
+			t.Run(fmt.Sprintf("weight=%s/aging=%d", weight, aging), func(t *testing.T) {
+				testParityWithMemorycache(t, weight, aging)
+			})
+		}
 	}
 }
 
-func testParityWithMemorycache(t *testing.T, sketchAgingAdds uint64) {
+func testParityWithMemorycache(t *testing.T, weight string, sketchAgingAdds uint64) {
 	// Small quotas and a narrow sketch keep every policy path active on
 	// a workload of a few thousand events: spills and demotions run
 	// constantly, admission compares reject, large fills evict many
@@ -306,8 +319,8 @@ func testParityWithMemorycache(t *testing.T, sketchAgingAdds uint64) {
 	cfg := simConfig{
 		capGiB:          0.002, // ~2MiB cap; ~524KiB per shard
 		shards:          4,
-		weight:          "hybrid",
-		sketchBits:      8, // per-shard width 6: aging fires repeatedly
+		weight:          weight, // production default bytes + hybrid fallback
+		sketchBits:      8,      // per-shard width 6: aging fires repeatedly
 		sketchAgingAdds: sketchAgingAdds,
 		windowRatio:     0.01,
 		protRatio:       0.80,
@@ -428,11 +441,11 @@ func testParityWithMemorycache(t *testing.T, sketchAgingAdds uint64) {
 // touched hot (promoted into protected) while the sketch ages (the
 // cold entries halve to zero), then one candidate that fits the quota
 // but not the free space must evict everyone — including the protected
-// hot entries — to be stored. Production's compare (off) stores it;
-// each size-aware guard must refuse it, and a fraction set above the
-// candidate's share must leave it stored (the gate, not the guard,
-// decides). The off behavior itself is pinned against the real cache
-// by TestParityWithMemorycache.
+// hot entries — to be stored. Production's greedy byte-density
+// compare stores it; each size-aware guard must refuse it, and a
+// fraction set above the candidate's share must leave it stored (the
+// gate, not the guard, decides). That baseline behavior is pinned
+// against the real cache by TestParityWithMemorycache.
 func TestSizeAwareModesBite(t *testing.T) {
 	// Small files: 3-char keys + 100B + 256B overhead = 359 accounted;
 	// ten of them fill the shard exactly. The large candidate: 3000B,
@@ -453,6 +466,7 @@ func TestSizeAwareModesBite(t *testing.T) {
 		windowRatio: 0.01,
 		protRatio:   0.80,
 		syncFillMiB: 4,
+		greedyMode:  greedyProduction,
 	}
 	base.maxEntryGiB = float64(quota) / float64(1<<30)
 
@@ -478,25 +492,30 @@ func TestSizeAwareModesBite(t *testing.T) {
 	big := add("big", 3000)
 	events = append(events, big)
 
-	runMode := func(sizeMode string, sizeFrac float64, sizeThresh uint8, sizeSpec string) (fills, rejects, evictions int64) {
+	runMode := func(sizeMode sizeAdmissionMode, sizeFrac float64, sizeThresh uint8, sizeSpec string) (fills, rejects, evictions int64) {
 		cfg := base
 		cfg.sizeMode, cfg.sizeFrac, cfg.sizeThresh, cfg.sizeSpec = sizeMode, sizeFrac, sizeThresh, sizeSpec
 		_, _, _, res := driveSim(cfg, files, events)
 		return res.fillsStored, res.fillsReject, res.evictions
 	}
 
-	// off: the production compare admits (candidate est beats the
-	// aged-out victim) and the fill evicts all ten entries.
-	fills, rejects, evict := runMode("", 0, 0, "")
+	// No size guard: the production greedy byte-density compare admits
+	// (candidate density beats the aged-out victim average) and the
+	// fill evicts all ten entries.
+	fills, rejects, evict := runMode(sizeAdmissionOff, 0, 0, "")
 	if fills != 11 || rejects != 0 || evict != 10 {
-		t.Fatalf("off: fills=%d rejects=%d evict=%d, want 11/0/10", fills, rejects, evict)
+		t.Fatalf("production default: fills=%d rejects=%d evict=%d, want 11/0/10", fills, rejects, evict)
 	}
 	for _, tc := range []struct {
 		name string
-		mode string
+		mode sizeAdmissionMode
 		frac float64
 		th   uint8
-	}{{"hot", "hot", 0, 0}, {"th", "th", 0.25, 3}, {"prot", "prot", 0.10, 0}} {
+	}{
+		{"hot", sizeAdmissionHot, 0, 0},
+		{"th", sizeAdmissionTh, 0.25, 3},
+		{"prot", sizeAdmissionProt, 0.10, 0},
+	} {
 		fills, rejects, evict = runMode(tc.mode, tc.frac, tc.th, tc.name)
 		if fills != 10 || rejects != 1 || evict != 0 {
 			t.Errorf("%s: fills=%d rejects=%d evict=%d, want 10/1/0 (must refuse the whole-shard candidate)",
@@ -505,9 +524,110 @@ func TestSizeAwareModesBite(t *testing.T) {
 	}
 	// The fraction gate, not the guard, decides: a threshold above the
 	// candidate's share of the quota leaves production behavior intact.
-	fills, rejects, evict = runMode("th", 0.99, 3, "th0.99:3")
+	fills, rejects, evict = runMode(sizeAdmissionTh, 0.99, 3, "th0.99:3")
 	if fills != 11 || rejects != 0 || evict != 10 {
 		t.Errorf("th0.99:3: fills=%d rejects=%d evict=%d, want 11/0/10 (frac gate inactive)", fills, rejects, evict)
+	}
+}
+
+// TestParityGreedyDensityDistinguishesLegacy pins a deterministic
+// fixture where greedy byte-density and the legacy single-victim
+// compare disagree, so the parity test cannot pass by coincidence:
+// ten small entries fill one shard exactly, five hot entries are
+// promoted to protected and accumulate frequency, and a large
+// candidate is then requested twice. Its second request beats the cold
+// probation victim (estimate 2 > 1, so legacy admits and evicts all
+// ten) but its estimated byte density cannot beat the eviction set's
+// average dominated by the five hot protected entries, so production
+// greedy density refuses both fills and keeps the ten entries.
+func TestParityGreedyDensityDistinguishesLegacy(t *testing.T) {
+	const quota int64 = 10 * (3 + 100 + 256) // len("s00") + 100 + EntryOverhead
+	if quota != 10*(3+100+entryOverhead) {
+		t.Fatalf("unexpected overhead: quota=%d", quota)
+	}
+	var files []synthFile
+	for i := 0; i < 10; i++ {
+		files = append(files, synthFile{key: fmt.Sprintf("s%02d", i), size: 100})
+	}
+	const bigID = int32(10)
+	files = append(files, synthFile{key: "big", size: 3000})
+
+	var events []int32
+	for i := int32(0); i < 10; i++ {
+		events = append(events, i)
+	}
+	for _, hot := range []int32{0, 1, 2, 3, 4} {
+		for i := 0; i < 30; i++ {
+			events = append(events, hot)
+		}
+	}
+	events = append(events, bigID, bigID)
+
+	cfg := simConfig{
+		capGiB:          float64(quota) / float64(1<<30), // exact power-of-two shift
+		shards:          1,
+		weight:          "hybrid",
+		maxEntryGiB:     float64(quota) / float64(1<<30),
+		sketchBits:      10, // wide enough that only the designed policy decides
+		sketchAgingAdds: 1 << 20,
+		windowRatio:     0.01,
+		protRatio:       0.80,
+		syncFillMiB:     4,
+		greedyMode:      greedyProduction,
+	}
+	capBytes := int64(cfg.capGiB * float64(1<<30))
+	maxEntry := int64(cfg.maxEntryGiB * float64(1<<30))
+	if capBytes != quota || maxEntry != quota {
+		t.Fatalf("fixture sizing drifted: cap=%d maxEntry=%d quota=%d", capBytes, maxEntry, quota)
+	}
+
+	simClasses, simResident, simHeld, simRes := driveSim(cfg, files, events)
+	realClasses, realResident, realHeld, realEvict := driveMemorycache(t, cfg, capBytes, maxEntry, files, events)
+
+	// The production simulator must match the live greedy cache.
+	if len(simClasses) != len(realClasses) {
+		t.Fatalf("class stream lengths differ: sim %d, real %d", len(simClasses), len(realClasses))
+	}
+	for i := range realClasses {
+		if simClasses[i] != realClasses[i] {
+			t.Fatalf("event %d (%s): sim says %s, real cache says %s",
+				i, files[events[i]].key, className(simClasses[i]), className(realClasses[i]))
+		}
+	}
+	if simRes.fillsStored != 10 || simRes.fillsReject != 2 || simRes.evictions != 0 {
+		t.Errorf("greedy sim: fills=%d rejects=%d evict=%d, want 10/2/0",
+			simRes.fillsStored, simRes.fillsReject, simRes.evictions)
+	}
+	if realEvict != 0 {
+		t.Errorf("real greedy cache evictions=%d, want 0", realEvict)
+	}
+	if len(simResident) != 10 || len(realResident) != 10 {
+		t.Errorf("resident sizes: sim=%d real=%d, want 10 (hot entries kept)", len(simResident), len(realResident))
+	}
+	if len(simHeld) != len(realHeld) || len(simHeld) == 0 || simHeld[0] != realHeld[0] || simHeld[0] != quota {
+		t.Errorf("per-shard held: sim=%v real=%v, want [%d]", simHeld, realHeld, quota)
+	}
+
+	// The legacy single-victim control must diverge on this fixture.
+	legacyCfg := cfg
+	legacyCfg.greedyMode = greedyOff
+	legacyClasses, legacyResident, _, legacyRes := driveSim(legacyCfg, files, events)
+	if legacyRes.fillsStored != 11 || legacyRes.fillsReject != 1 || legacyRes.evictions != 10 {
+		t.Errorf("legacy off sim: fills=%d rejects=%d evict=%d, want 11/1/10",
+			legacyRes.fillsStored, legacyRes.fillsReject, legacyRes.evictions)
+	}
+	if len(legacyResident) != 1 {
+		t.Errorf("legacy resident entries=%d, want 1 (the candidate admitted)", len(legacyResident))
+	}
+	diverged := false
+	for i := range realClasses {
+		if legacyClasses[i] != realClasses[i] {
+			diverged = true
+			break
+		}
+	}
+	if !diverged {
+		t.Fatal("fixture does not distinguish greedy density from legacy admission")
 	}
 }
 
