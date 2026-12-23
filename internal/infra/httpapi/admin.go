@@ -269,7 +269,10 @@ type entryJSON struct {
 // handleRefresh force-revalidates one cached path (GLOSSARY: Refresh):
 // changed -> evict + refill through the normal pipeline; unchanged ->
 // the stored entry is confirmed; not cached -> no-op. ?path=<rel>,
-// with or without the leading slash. Returns immediately either way.
+// with or without the leading slash; a trailing slash addresses the
+// directory's listing (spec story 29's "one path" covers listings —
+// GLOSSARY: an Entry is a cached origin file or listing). Returns
+// immediately either way.
 func (a *Admin) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
@@ -294,10 +297,12 @@ type refreshJSON struct {
 	Status string `json:"status"` // refreshed | refreshing | not_cached
 }
 
-// handleEvict drops the one entry stored under ?path=<rel>. Listings
-// are addressed the same way once the autoindex slice stores them;
-// today the cache's keys are root-relative file paths, and a path that
-// matches nothing simply reports evicted: false.
+// handleEvict drops the one entry stored under ?path=<rel>: a file
+// path addresses the file's key, a path with a trailing slash the
+// listing entry (GLOSSARY: an Entry is a cached origin file or
+// listing — files never end in "/", and the 301 machinery guarantees
+// the slash form for directories). A path that matches nothing
+// simply reports evicted: false.
 func (a *Admin) handleEvict(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
@@ -322,9 +327,17 @@ func (a *Admin) handleFlush(w http.ResponseWriter, r *http.Request) {
 }
 
 // cacheKey maps a ?path= value to the cache's key form: the
-// root-relative origin name, tolerating the leading slash operators
-// naturally paste from a URL path.
-func cacheKey(path string) string { return strings.TrimPrefix(path, "/") }
+// root-relative origin name for a file, tolerating the leading slash
+// operators naturally paste from a URL path; the synthetic listing
+// key (domain.ListingKey) for a path with a trailing slash — the
+// form the 301 machinery guarantees for directories, so a listing is
+// addressable without a second parameter.
+func cacheKey(path string) string {
+	if strings.HasSuffix(path, "/") {
+		return domain.ListingKey(strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/"))
+	}
+	return strings.TrimPrefix(path, "/")
+}
 
 // --- /metrics and /api/stats ---
 

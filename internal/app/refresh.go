@@ -4,7 +4,10 @@
 // pipeline — synchronously at or below the sync-fill cutoff (the fill
 // completes before the response), as one background loader above it.
 // An unchanged path is confirmed as-is, and an uncached path is a
-// no-op. The action always returns immediately.
+// no-op. The action always returns immediately. Both entry kinds
+// answer to it (GLOSSARY: an Entry is a cached origin file or
+// listing): files by their path, directory listings by the
+// trailing-slash form (refreshListing).
 
 package app
 
@@ -39,6 +42,10 @@ const (
 // Refresh force-revalidates one cached path and returns immediately.
 // The semantics, in order:
 //
+//   - a trailing slash names a directory: the listing form — the same
+//     semantics run against the listing entry (refreshListing below:
+//     confirm an unchanged directory, evict and regenerate a changed
+//     one through the normal listing pipeline);
 //   - a `cache: never` path (decidable without a size) or an uncached
 //     path is a no-op — not_cached; refresh only ever concerns cached
 //     paths;
@@ -54,6 +61,13 @@ const (
 //   - an origin the stat cannot find evicts the entry and
 //     reports not_cached; other origin errors fail the action.
 func (s *FileServer) Refresh(urlPath string) (RefreshStatus, error) {
+	// A trailing slash names a directory: the listing form — files
+	// never end in "/", and the 301 machinery guarantees the slash
+	// form for directories — so the action addresses the listing entry
+	// under its synthetic key.
+	if strings.HasSuffix(urlPath, "/") {
+		return s.refreshListing(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), urlPath)
+	}
 	name := strings.TrimPrefix(urlPath, "/")
 
 	// The same pre-stat fast path as serving: a size-free never rule
@@ -123,4 +137,84 @@ func (s *FileServer) Refresh(urlPath string) (RefreshStatus, error) {
 	}
 	s.spawnLoader(name, plan)
 	return RefreshRefreshing, nil
+}
+
+// refreshListing is Refresh for one directory listing (the
+// trailing-slash form, spec story 29's "one path" covering listings):
+// GLOSSARY Refresh semantics against the synthetic listing key. The
+// forced check is a stat of the directory — an unchanged entry is
+// confirmed (its revalidation window re-arms, no re-render); a changed
+// one is evicted and regenerated through the normal listing pipeline.
+// Design choice: regeneration is SYNCHRONOUS — the app already exposes
+// the listing fill as a cheap synchronous call (fillListing, one
+// readdir+stat sweep behind the same singleflight and
+// reserve-before-read admission as a miss), so refresh reuses it and
+// reports refreshed; the next request HITs the regenerated listing
+// instead of triggering the regeneration itself. A regeneration that
+// could not store (over the admission cutoff without `cache: always`,
+// or a hard-cap refusal) reports not_cached, like a refused file
+// refill. An uncached listing is a no-op by contract.
+func (s *FileServer) refreshListing(name, urlPath string) (RefreshStatus, error) {
+	key := domain.ListingKey(name)
+
+	// The same pre-stat fast path as serving a listing: a size-free
+	// never rule means no cache work exists for this path.
+	if s.rules.Never(urlPath, domain.PathTypeDir) {
+		return RefreshNotCached, nil
+	}
+
+	entry, ok := s.cache.Lookup(key)
+	if !ok {
+		return RefreshNotCached, nil // never cached: a no-op by contract
+	}
+
+	st, err := s.src.Stat(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// The origin lost the directory: the listing describes
+			// nothing servable anymore. Evict it and report the outcome.
+			s.cache.Evict(key)
+			return RefreshNotCached, nil
+		}
+		return "", fmt.Errorf("refresh listing %s: %w", urlPath, err)
+	}
+	if !st.IsDir {
+		// A file now sits where the listing's directory was: the entry
+		// describes nothing servable anymore.
+		s.cache.Evict(key)
+		return RefreshNotCached, nil
+	}
+
+	aspects := s.rules.Match(urlPath, entry.Size, domain.PathTypeDir)
+	if aspects.Cache == domain.CacheNever {
+		// A never rule with the listing size in hand: total like every
+		// never decision — the listing goes, and the path is not
+		// cached.
+		s.cache.Evict(key)
+		return RefreshNotCached, nil
+	}
+
+	if st.ModTime.Equal(entry.ModTime) {
+		// Unchanged: the stored listing already reflects the
+		// directory. Confirm it — the revalidation window re-arms —
+		// with no re-render.
+		entry.MarkValidated(time.Now())
+		return RefreshRefreshed, nil
+	}
+
+	// Changed: the generated listing is immutable after admission, so
+	// evict and regenerate through the normal pipeline.
+	s.cache.Evict(key)
+	file, err := s.fillListing(name, urlPath, domain.DecisionMiss)
+	if err != nil {
+		return "", err
+	}
+	if file.Decision == domain.DecisionBypass {
+		// The regenerated listing could not be stored — over the
+		// admission cutoff without an always rule, or a hard-cap
+		// refusal: the path is not cached now, and the next request
+		// regenerates like any uncut listing.
+		return RefreshNotCached, nil
+	}
+	return RefreshRefreshed, nil
 }
