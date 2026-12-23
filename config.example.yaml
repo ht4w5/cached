@@ -1,7 +1,8 @@
 # cached — example configuration.
 #
-# Start with:  cached --config /etc/cached/config.yaml
-# Validate without serving:  cached --config /etc/cached/config.yaml --check-config
+# Start with:  cp config.example.yaml config.yaml && cached
+# Validate without serving:  cp config.example.yaml config.yaml && cached --check-config
+# (or pass --config ./config.yaml explicitly)
 #
 # Precedence: CLI flags override this file, this file overrides the
 # built-in defaults shown below. Every value here is the default; an
@@ -12,8 +13,9 @@
 
 server:
   # TCP ("127.0.0.1:8080") or Unix socket ("unix:/run/cached/cached.sock").
-  # The default config path is /etc/cached/config.yaml when --config is
-  # not given; if that file does not exist, flags and defaults apply.
+  # The default config path is ./config.yaml (relative to the working
+  # directory) when --config is not given; if that file does not exist,
+  # flags and defaults apply.
   listen: 127.0.0.1:8080
   # root: /srv/mirror          # required: the repository root to serve
   # unix_socket_mode: "0660"    # unix listen only; nginx's user must share

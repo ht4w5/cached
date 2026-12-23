@@ -13,7 +13,7 @@
 services:
   cached:
     image: cached:latest
-    command: ["--config", "/etc/cached/config.yaml"]
+    command: ["--config", "/config.yaml"]
 
     volumes:
       # The repository root, read-only: cached never writes the origin
@@ -28,8 +28,8 @@ services:
       # read_only is set below.
       - /run/cached:/run/cached
       # The config file, read-only. Start it from config.example.yaml
-      # in the repository root.
-      - ./config.yaml:/etc/cached/config.yaml:ro
+      # in the repository root (cp config.example.yaml config.yaml).
+      - ./config.yaml:/config.yaml:ro
 
     environment:
       # Layer 2 of the memory scheme: GOMEMLIMIT — the Go GC's soft

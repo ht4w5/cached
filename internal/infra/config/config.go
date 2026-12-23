@@ -33,8 +33,9 @@ import (
 )
 
 // DefaultPath is the config file probed when -c/--config is not given.
-// When it is absent the service runs from flags and defaults, silently.
-var DefaultPath = "/etc/cached/config.yaml"
+// It is relative to the process working directory. When it is absent the
+// service runs from flags and defaults, silently.
+var DefaultPath = "./config.yaml"
 
 // Built-in defaults, mirroring the spec's YAML prototype. Flags override
 // them, the config file overrides them, nothing else does.

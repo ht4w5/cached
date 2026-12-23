@@ -54,7 +54,7 @@ CGO_ENABLED=0 make build   # produces bin/cached
 The repository root is the only required setting. A minimal config:
 
 ```yaml
-# /etc/cached/config.yaml
+# config.yaml (at the repository root)
 server:
   root: /srv/mirror
 ```
@@ -62,17 +62,17 @@ server:
 Validate the configuration — including rule compilation — without serving:
 
 ```bash
-cached --check-config --config /etc/cached/config.yaml
+cached --check-config --config ./config.yaml
 ```
 
 Run:
 
 ```bash
-cached --config /etc/cached/config.yaml
+cached --config ./config.yaml
 ```
 
-`--config` defaults to `/etc/cached/config.yaml` when that file exists; without it,
-flags and built-in defaults apply. Precedence everywhere: **flags over config file
+`--config` defaults to `./config.yaml` (relative to the working directory) when that
+file exists; without it, flags and built-in defaults apply. Precedence everywhere: **flags over config file
 over defaults**. `cached --help` lists every flag: `-c/--config`, `-l/--listen`,
 `-r/--root`, `--cache-size`, `--log-level`, `--log-format`, `--check-config`,
 `-v/--version`.

@@ -28,6 +28,7 @@ schema.
 - `--check-config` validates config only — no fs probing, no bind attempt; root reachability and bindability stay serve-time errors. It also rejects a config that could never serve (e.g. missing root anywhere).
 - `config.DefaultPath` is a package var; `cmd/cached`'s `TestMain` pins it to a nonexistent temp path so flags-only test runs never probe the host's real `/etc/cached/config.yaml` (child processes inherit the guard via their own `TestMain`).
 - `config.example.yaml` documents the shipped schema (server/http/log + a note that cache/admin/autoindex/rules keys are accepted but owned by later slices); verified live via `cached --config config.example.yaml --check-config` → `config OK`.
+- Update: the default config path is now `./config.yaml` (relative to the process working directory), changed from `/etc/cached/config.yaml`; original record above left intact.
 
 ## Answer
 

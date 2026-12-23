@@ -25,7 +25,7 @@ import (
 // Run → exit 0) is exercised, not a stub.
 func TestMain(m *testing.M) {
 	// Flags-only runs must stay deterministic: never let the test process
-	// probe the machine's real default config path.
+	// probe the machine's real default config path (./config.yaml).
 	config.DefaultPath = filepath.Join(os.TempDir(), "cached-test-no-default-config.yaml")
 	_ = os.Remove(config.DefaultPath)
 	if os.Getenv("CACHED_TEST_CHILD") == "1" {

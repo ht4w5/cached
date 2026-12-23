@@ -528,3 +528,9 @@ unix-socket lifecycle + mode, shutdown drain deadline, directory 301 + dotfile b
 coalescing semantics, per-shard skew bound + gauges, integrity sweep cadence (`integrity_interval`),
 no-auth admin stance, refresh pipeline semantics, committed JSON golden fixture, restart-only config —
 the hard-to-reverse ones are recorded in `docs/adr/`.
+
+---
+
+> Update: the default config path is now `./config.yaml` (relative to the process working
+directory), changed from `/etc/cached/config.yaml`; the references above are preserved as
+the original planning snapshot.
