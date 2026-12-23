@@ -53,8 +53,11 @@ var servingDecisions = []domain.Decision{
 	domain.DecisionHit, domain.DecisionMiss, domain.DecisionBypass, domain.DecisionStale,
 }
 
-// decisionLabel is a decision's metric-label form: the GLOSSARY value
-// in lower case.
+// decisionLabel is a decision's metric-label form: the decision
+// value lowercased, as the spec fixes the histogram labels (user
+// story 24: "labeled by decision (hit|miss|bypass|stale)"). The
+// Cached-Status header carries the GLOSSARY value verbatim; only the
+// Prometheus labels use the lowercase form.
 func decisionLabel(d domain.Decision) string {
 	return strings.ToLower(string(d))
 }

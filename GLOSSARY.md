@@ -8,6 +8,8 @@ Its vocabulary covers serving decisions, freshness actions, cache structure, fil
 ### Serving decisions
 
 Values of the `Cached-Status` response header and the request-latency histogram labels.
+In the histogram the label is the decision value in Prometheus's lowercase form
+(`hit|miss|bypass|stale`), per the spec's user story 24; the header carries the value verbatim.
 
 **HIT**:
 Served from cache without touching the origin.
