@@ -89,7 +89,7 @@ func newAdminFixture(t *testing.T, cfgYAML string) *adminFixture {
 	}
 	files := app.NewFileServerWithAutoIndex(src, cache, cfg.Cache.MaxEntrySize,
 		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 
 	m := NewMetrics(cache)
 	var logbuf bytes.Buffer

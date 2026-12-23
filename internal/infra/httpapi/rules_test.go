@@ -53,7 +53,7 @@ func newRulesServerRoot(t *testing.T, o cacheOptions, specs []domain.Rule, root 
 	files := app.NewFileServer(src, cache, o.maxEntrySize, o.syncFillMax, revalidateTTL, ruleSet)
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 	return srv, src, cache
 }
 

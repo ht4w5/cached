@@ -1,7 +1,8 @@
 // coalesce.go holds the fill-mode machinery of the serving use case
 // (GLOSSARY: Fill, Loader): per-key singleflight for the fill modes,
-// the background-loader lifecycle, and the graceful-shutdown drain.
-// The two modes coalesce differently:
+// the background-loader lifecycle, and the shutdown cancellation of
+// in-flight fills (the spec's "cancel async fills"). The two modes
+// coalesce differently:
 //
 //   - sync fills are result-sharing — one fill runs and every waiter
 //     receives the same entry, because the request was going to wait
@@ -18,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 
 	"github.com/ht4w5/cached/internal/domain"
 	"golang.org/x/sync/singleflight"
@@ -29,45 +29,53 @@ type coalescer struct {
 	sync  singleflight.Group
 	async singleflight.Group
 
-	// Background-loader bookkeeping: the in-flight count and the
-	// stopped flag share one lock, so Shutdown can never miss a loader
-	// that has not yet been counted (a WaitGroup would race an Add
-	// landing while Wait runs).
+	// Background-loader bookkeeping: the stopped flag and every
+	// in-flight loader's cancel func share one lock, so Shutdown can
+	// never miss a loader that has not yet been counted (a WaitGroup
+	// would race an Add landing while Wait runs). stop() refuses new
+	// loaders and fires every registered cancel — the fills stop
+	// mid-read and unwind on their own.
 	mu      sync.Mutex
-	loaders int
 	stopped bool
+	next    int
+	cancels map[int]context.CancelFunc
 }
 
-// loaderEnter registers one starting loader and reports whether it may
-// run; after Shutdown it refuses.
-func (c *coalescer) loaderEnter() bool {
+// loaderEnter registers one starting loader and returns its
+// context — cancelled by stop, which stops the fill mid-read — plus
+// the func that unregisters the loader when it finishes. After stop
+// it refuses the loader outright: no new loads behind a shutdown.
+func (c *coalescer) loaderEnter() (context.Context, func(), bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
-		return false
+		return context.Background(), func() {}, false
 	}
-	c.loaders++
-	return true
+	if c.cancels == nil {
+		c.cancels = make(map[int]context.CancelFunc)
+	}
+	id := c.next
+	c.next++
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancels[id] = cancel
+	leave := func() {
+		cancel() // a finished loader's fill is done; the cancel is a harmless no-op
+		c.mu.Lock()
+		delete(c.cancels, id)
+		c.mu.Unlock()
+	}
+	return ctx, leave, true
 }
 
-// loaderLeave unregisters one finished loader.
-func (c *coalescer) loaderLeave() {
-	c.mu.Lock()
-	c.loaders--
-	c.mu.Unlock()
-}
-
-// loaderCount snapshots the in-flight loader count.
-func (c *coalescer) loaderCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.loaders
-}
-
-// stop refuses all future loaders.
+// stop refuses all future loaders and cancels every in-flight one:
+// each interrupted fill unwinds through its reservation-release path
+// on its own — nothing waits for it here.
 func (c *coalescer) stop() {
 	c.mu.Lock()
 	c.stopped = true
+	for _, cancel := range c.cancels {
+		cancel()
+	}
 	c.mu.Unlock()
 }
 
@@ -135,27 +143,65 @@ func (s *FileServer) fillAsync(name, urlPath string, plan fillPlan) (ServeFile, 
 // semantics: singleflight dedupes only the spawn).
 func (s *FileServer) spawnLoader(name string, plan fillPlan) {
 	_ = s.fills.async.DoChan(name, func() (any, error) {
-		if !s.fills.loaderEnter() {
+		ctx, leave, ok := s.fills.loaderEnter()
+		if !ok {
 			return nil, nil // shutting down: no new loads
 		}
-		defer s.fills.loaderLeave()
-		s.load(name, plan)
+		defer leave()
+		s.load(ctx, name, plan)
 		return nil, nil
 	})
 }
 
 // load is one background fill: the same reserve-before-read pipeline
-// as the sync path, run detached from any request.
-func (s *FileServer) load(name string, plan fillPlan) {
+// as the sync path, run detached from any request. The handle is
+// wrapped so Shutdown's cancellation stops the fill mid-read.
+func (s *FileServer) load(ctx context.Context, name string, plan fillPlan) {
 	f, err := s.src.Open(name)
 	if err != nil {
 		return // the origin vanished; the next miss may retry
 	}
-	_, _, _ = s.fillEntry(name, f, plan) // stored, or silently dropped (reservation refused)
+	_, _, _ = s.fillEntry(name, &cancelableFile{File: f, ctx: ctx}, plan) // stored, silently dropped (reservation refused), or cancelled by shutdown
 	f.Close()
 	s.cache.RecordFill(domain.FillAsync)
 	if plan.modeForced {
 		s.cache.RecordRuleDecision(domain.RuleForcedFill)
+	}
+}
+
+// cancelableFile races each Read against the loader context's
+// cancellation: Shutdown must stop a background fill mid-read (the
+// spec's "cancel async fills"), and an origin read is not otherwise
+// interruptible. A read that loses the race reports the context error
+// and the fill pipeline unwinds through its normal
+// reservation-release path; the abandoned read completes on its own
+// (a regular-file read is bounded by its reservation) and its bytes
+// are discarded — nothing waits on it. Only the async loader path
+// wraps its handle: sync fills belong to their requests, which the
+// HTTP drain deadline governs.
+type cancelableFile struct {
+	domain.File
+	ctx context.Context
+}
+
+func (f *cancelableFile) Read(p []byte) (int, error) {
+	if err := f.ctx.Err(); err != nil {
+		return 0, err
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		n, err := f.File.Read(p)
+		ch <- result{n, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.n, r.err
+	case <-f.ctx.Done():
+		return 0, f.ctx.Err()
 	}
 }
 
@@ -182,22 +228,13 @@ func (s *FileServer) fillEntry(name string, f domain.File, plan fillPlan) (*doma
 	return entry, stored, nil
 }
 
-// Shutdown stops the fill machinery: new background loaders are refused
-// and in-flight loaders are drained until ctx expires. A loader's
-// origin read is bounded by its reservation, so draining terminates on
-// its own; the deadline exists for pathological origins. Call it after
-// the HTTP server has drained (app.Run): request goroutines are the
-// only loader spawners, so the in-flight count can only fall from here.
-func (s *FileServer) Shutdown(ctx context.Context) error {
+// Shutdown stops the fill machinery: new background loaders are
+// refused, and every in-flight loader is cancelled — the spec's
+// shutdown decision ("cancel async fills") — so an interrupted fill
+// unwinds through its reservation-release path without Shutdown ever
+// waiting on an origin read, stalled or not. Call it after the HTTP
+// servers have drained (app.Run): request goroutines are the only
+// loader spawners, so nothing new can start from here.
+func (s *FileServer) Shutdown() {
 	s.fills.stop()
-	for {
-		if s.fills.loaderCount() == 0 {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
-	}
 }

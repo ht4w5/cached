@@ -154,7 +154,7 @@ func newAutoindexServer(t *testing.T, o indexServerOptions) (*httptest.Server, *
 	files := app.NewFileServerWithAutoIndex(src, cache, o.maxEntrySize, 1<<30, 0, ruleSet, o.mode)
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 	return srv, src, cache
 }
 

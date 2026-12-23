@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -148,12 +147,11 @@ func newCachedServer(t *testing.T, o cacheOptions) (*httptest.Server, *countingS
 	return srv, src, cache
 }
 
-// drainLoaders stops and drains the server's background loaders with a
-// bounded deadline, so a failed test never hangs in cleanup.
-func drainLoaders(files *app.FileServer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = files.Shutdown(ctx)
+// stopLoaders stops the server's background loaders — new spawns
+// refused, in-flight fills cancelled — so a failed test never hangs
+// in cleanup.
+func stopLoaders(files *app.FileServer) {
+	files.Shutdown()
 }
 
 // newCachedServerFS is newCachedServer plus the FileServer handle, for
@@ -180,7 +178,7 @@ func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countin
 
 	// Cleanup order (LIFO): drain the loaders, then close the server.
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 	return srv, src, cache, files
 }
 
@@ -279,7 +277,7 @@ func newGatedServer(t *testing.T, o cacheOptions, name string, firstN int) (*htt
 	// loaders finish, then drain the loaders, then close the server — a
 	// failing test must never hang on a gated read.
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 	t.Cleanup(gate.releaseGate)
 	return srv, src, cache, files, gate
 }
@@ -852,18 +850,20 @@ func TestConcurrentAsyncMissesShareOneLoader(t *testing.T) {
 	}
 }
 
-func TestShutdownDrainsInFlightLoaders(t *testing.T) {
-	// Graceful shutdown must not drop a fill that is already running:
-	// Shutdown blocks while a loader is mid-read (the read is bounded by
-	// its reservation, so the wait terminates) and returns nil only
-	// once the loader has finished — by which point its entry is
-	// committed.
+func TestShutdownCancelsInFlightLoaders(t *testing.T) {
+	// The spec's shutdown decision says "cancel async fills": Shutdown
+	// must cancel a fill that is already running, not drain it — it
+	// returns without waiting on the gated origin read, the
+	// interrupted fill unwinds through its reservation-release path,
+	// and nothing commits. The abandoned read finishes on its own
+	// once the gate opens — its bytes are discarded — and the
+	// client's own stream was never the loader's to wait for.
 	srv, _, cache, files, gate := newGatedServer(t, cacheOptions{
 		cap:          32 << 20, // per-shard quota 1MiB: big.bin fits
 		maxEntrySize: 1 << 30,
 		syncFillMax:  4096, // big.bin is async territory
 		shards:       32,
-	}, "big.bin", 0)
+	}, "big.bin", 4096) // partial first read: the loader blocks mid-ReadFull, not in the growth probe
 	client := srv.Client()
 	client.Timeout = 5 * time.Second
 
@@ -872,109 +872,77 @@ func TestShutdownDrainsInFlightLoaders(t *testing.T) {
 		t.Fatalf("GET large miss: %v", err)
 	}
 	defer resp.Body.Close()
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
+		t.Fatalf("large miss Cached-Status = %q, want BYPASS", got)
+	}
 	pollUntil(t, 5*time.Second, "background fill did not start", func() bool {
 		return cache.Stats().ReservedBytes == accountedFor("big.bin", bigSize)
 	})
 
-	// Shutdown runs while the loader is mid-read and must block on it.
-	shutdownErr := make(chan error, 1)
+	// Shutdown runs while the loader is mid-read — the gate is still
+	// closed — and must return without waiting for it.
+	done := make(chan struct{})
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		shutdownErr <- files.Shutdown(ctx)
+		files.Shutdown()
+		close(done)
 	}()
 	select {
-	case err := <-shutdownErr:
-		t.Fatalf("Shutdown returned %v while its loader was still in flight", err)
-	case <-time.After(100 * time.Millisecond):
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown waited on the gated origin read instead of cancelling the fill")
 	}
 
-	// Let the loader finish; Shutdown drains it and returns nil.
+	// The cancelled fill unwound through its reservation-release path
+	// — all while the gate never opened — so nothing is held and
+	// nothing committed.
+	pollUntil(t, 5*time.Second, "cancelled loader never released its reservation", func() bool {
+		return cache.Stats().ReservedBytes == 0
+	})
+	if st := cache.Stats(); st.Entries != 0 || st.AccountedBytes != 0 {
+		t.Errorf("cache after cancelled fill: entries=%d accounted=%d, want 0/0", st.Entries, st.AccountedBytes)
+	}
+
+	// The abandoned read finishes harmlessly once unblocked, and the
+	// client's own stream still delivers the right bytes.
 	gate.releaseGate()
-	select {
-	case err := <-shutdownErr:
-		if err != nil {
-			t.Fatalf("Shutdown: %v, want nil (drained, not deadline-killed)", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Shutdown did not return after the loader drained")
-	}
-	// Draining means the fill committed before Shutdown returned.
-	if st := cache.Stats(); st.Entries != 1 {
-		t.Errorf("entries after drained shutdown = %d, want 1", st.Entries)
-	}
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		t.Errorf("drain response body: %v", err)
 	}
 }
 
-func TestShutdownDeadlineReturnsAndServingStaysCorrect(t *testing.T) {
-	// A drain that hits its deadline reports it and gives up waiting —
-	// but nothing breaks: the in-flight read is bounded by its
-	// reservation and completes on its own, no new loaders spawn after
-	// Shutdown, and requests still in flight keep serving correct
-	// bytes.
-	srv, _, cache, files, gate := newGatedServer(t, cacheOptions{
-		cap:          32 << 20, // per-shard quota 1MiB: big.bin fits
+func TestShutdownRefusesNewLoadersAndServingStaysCorrect(t *testing.T) {
+	// After Shutdown no new background loaders spawn (a stopped server
+	// must not start new fills), but serving stays correct: a fresh
+	// async-territory miss still streams BYPASS with the right bytes,
+	// and no async fill is counted for it.
+	srv, _, cache, files := newCachedServerFS(t, cacheOptions{
+		cap:          32 << 20,
 		maxEntrySize: 1 << 30,
 		syncFillMax:  4096, // big.bin is async territory
 		shards:       32,
-	}, "big.bin", 0)
+	})
 	client := srv.Client()
 	client.Timeout = 5 * time.Second
 
+	files.Shutdown()
+
 	resp, err := client.Get(srv.URL + "/big.bin")
-	if err != nil {
-		t.Fatalf("GET large miss: %v", err)
-	}
-	defer resp.Body.Close()
-	pollUntil(t, 5*time.Second, "background fill did not start", func() bool {
-		return cache.Stats().ReservedBytes == accountedFor("big.bin", bigSize)
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	if err := files.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Shutdown with an in-flight loader = %v, want DeadlineExceeded", err)
-	}
-
-	// After Shutdown no new loaders spawn, but serving stays correct:
-	// a fresh miss still streams BYPASS with the right bytes.
-	resp2, err := client.Get(srv.URL + "/big.bin")
 	if err != nil {
 		t.Fatalf("GET after shutdown: %v", err)
 	}
-	defer resp2.Body.Close()
-	if got := resp2.Header.Get("Cached-Status"); got != "BYPASS" {
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Cached-Status"); got != "BYPASS" {
 		t.Errorf("GET after shutdown Cached-Status = %q, want BYPASS", got)
 	}
-
-	// The abandoned in-flight read completes on its own once unblocked.
-	gate.releaseGate()
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		t.Errorf("drain first response: %v", err)
-	}
-	body2, err := io.ReadAll(resp2.Body)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Errorf("drain second response: %v", err)
+		t.Fatalf("read body after shutdown: %v", err)
 	}
-	if string(body2) != bigContent() {
+	if string(body) != bigContent() {
 		t.Error("GET after shutdown body differs from the origin bytes")
 	}
-	pollUntil(t, 5*time.Second, "the in-flight loader never completed", func() bool {
-		return cache.Stats().Entries == 1
-	})
-	// Exactly one async fill ran: the pre-shutdown loader. The
-	// post-shutdown miss's spawn was refused and counted nothing.
-	if st := cache.Stats(); st.AsyncFills != 1 {
-		t.Errorf("async fills after shutdown = %d, want 1", st.AsyncFills)
-	}
-
-	// With the loader gone, a fresh Shutdown drains instantly.
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer drainCancel()
-	if err := files.Shutdown(drainCtx); err != nil {
-		t.Errorf("second Shutdown: %v, want nil", err)
+	if st := cache.Stats(); st.AsyncFills != 0 {
+		t.Errorf("async fills after shutdown = %d, want 0 (the spawn was refused)", st.AsyncFills)
 	}
 }
 
@@ -1306,7 +1274,7 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 		t.Fatalf("memorycache.New: %v", err)
 	}
 	files := app.NewFileServer(src, cache, 1<<30, 1<<30, 0, nil)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 	srv := httptest.NewServer(NewHandler(files))
 	t.Cleanup(srv.Close)
 

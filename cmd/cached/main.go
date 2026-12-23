@@ -206,24 +206,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		IntegrityInterval: cfg.Cache.IntegrityInterval,
 	}).Start(ctx)
 
-	// Drain background loaders after the HTTP server has drained: request
-	// goroutines are the only spawners, so the loader count only falls
-	// from here. The bounded deadline mirrors the HTTP drain window.
-	drainLoaders := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
-		defer cancel()
-		if err := files.Shutdown(ctx); err != nil {
-			log.Warn().Err(err).Msg("background loader drain deadline exceeded")
-		}
-	}
+	// Stop background loaders after the HTTP servers have drained:
+	// request goroutines are the only spawners, so no new fill can
+	// start from here, and every in-flight one is cancelled (the spec's
+	// "cancel async fills") — its reservation unwinds through the
+	// fill pipeline's release path, never delaying the shutdown on a
+	// stalled origin read.
+	stopLoaders := files.Shutdown
 
 	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: cfg.HTTP.ShutdownTimeout}); err != nil {
 		log.Error().Err(err).Msg("startup failed")
 		stopSweeps()
-		drainLoaders()
+		stopLoaders()
 		return 1
 	}
 	stopSweeps()
-	drainLoaders()
+	stopLoaders()
 	return 0
 }
