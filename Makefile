@@ -15,6 +15,8 @@ LDFLAGS := -X '$(IDENT).version=$(VERSION)' -X '$(IDENT).commit=$(COMMIT)' \
 
 .PHONY: build e2e dev replay
 
+all: build
+
 # Offline retention replay (docs/replay.md): the tracked simulator over
 # operator-local 24h datasets (gitignored, never committed). CONFIGS are
 # comma specs: capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
