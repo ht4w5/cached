@@ -24,6 +24,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/ht4w5/cached/internal/app"
+	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
@@ -287,6 +288,15 @@ rules:
 		Log struct {
 			Level string `json:"level"`
 		} `json:"log"`
+		Identity struct {
+			Name      string `json:"name"`
+			Version   string `json:"version"`
+			Commit    string `json:"commit"`
+			BuildDate string `json:"build_date"`
+			Dirty     string `json:"dirty"`
+			GoVersion string `json:"go_version"`
+			Platform  string `json:"platform"`
+		} `json:"identity"`
 		Rules []struct {
 			Match struct {
 				PathExact  string `json:"path_exact"`
@@ -326,6 +336,15 @@ rules:
 	}
 	if dump.Log.Level != "info" {
 		t.Errorf("log.level = %q, want info", dump.Log.Level)
+	}
+	if dump.Identity.Name != identity.Name() ||
+		dump.Identity.Version != identity.Version() ||
+		dump.Identity.Commit != identity.Commit() ||
+		dump.Identity.BuildDate != identity.BuildDate() ||
+		dump.Identity.Dirty != identity.Dirty() ||
+		dump.Identity.GoVersion != identity.GoVersion() ||
+		dump.Identity.Platform != identity.Platform() {
+		t.Errorf("identity = %+v, want the running binary's identity", dump.Identity)
 	}
 	if dump.ConfigFile == "" {
 		t.Error("config_file empty, want the fixture's config path")
@@ -533,6 +552,9 @@ rules:
 	m := parseExposition(t, body)
 
 	// Decision counters, exactly the traffic driven above.
+	buildInfo := fmt.Sprintf(`cached_build_info{version=%q,commit=%q,build_date=%q,dirty=%q,go_version=%q,platform=%q}`,
+		identity.Version(), identity.Commit(), identity.BuildDate(),
+		identity.Dirty(), identity.GoVersion(), identity.Platform())
 	for name, want := range map[string]float64{
 		`cached_responses_total{decision="hit"}`:                 1,
 		`cached_responses_total{decision="miss"}`:                1,
@@ -552,6 +574,7 @@ rules:
 		`cached_reserved_bytes`:           0,
 		`cached_reconcile_drift_total`:    0, // ticket 10's sweeps, pre-registered at zero
 		`cached_integrity_failures_total`: 0,
+		buildInfo:                         1,
 	} {
 		if got, ok := m[name]; !ok || got != want {
 			t.Errorf("%s = %v (present %v), want %v", name, got, ok, want)

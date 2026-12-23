@@ -5,8 +5,10 @@
 #   cache.max_size (40GiB)  <  GOMEMLIMIT (42GiB)  <  container limit (48g)
 #
 # The image is a static binary on a scratch/distroless base:
-#   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --always)" -o cached ./cmd/cached
-# then a FROM scratch stage: COPY cached / ENTRYPOINT ["/cached"].
+#   CGO_ENABLED=0 make build
+# (the Makefile stamps internal/identity via -ldflags; the binary is bin/cached)
+# then a FROM scratch stage: COPY bin/cached /cached
+# ENTRYPOINT ["/cached"].
 
 services:
   cached:

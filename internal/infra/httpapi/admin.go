@@ -22,6 +22,7 @@ import (
 
 	"github.com/ht4w5/cached/internal/app"
 	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
@@ -466,13 +467,27 @@ func (a *Admin) handleConfig(w http.ResponseWriter, r *http.Request) {
 // unlimited where that is the semantic), sizes in bytes, the socket
 // mode in octal.
 type configJSON struct {
-	Server     serverJSON `json:"server"`
-	HTTP       httpJSON   `json:"http"`
-	Admin      adminJSON  `json:"admin"`
-	Cache      cacheJSON  `json:"cache"`
-	Log        logJSON    `json:"log"`
-	Rules      []ruleJSON `json:"rules"`
-	ConfigFile string     `json:"config_file,omitempty"`
+	Server     serverJSON   `json:"server"`
+	HTTP       httpJSON     `json:"http"`
+	Admin      adminJSON    `json:"admin"`
+	Cache      cacheJSON    `json:"cache"`
+	Log        logJSON      `json:"log"`
+	Identity   identityJSON `json:"identity"`
+	Rules      []ruleJSON   `json:"rules"`
+	ConfigFile string       `json:"config_file,omitempty"`
+}
+
+// identityJSON is the build/runtime identity of the running binary:
+// linker-injected version, commit, build date, and dirty flag, plus
+// the Go version and platform it was built for.
+type identityJSON struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Commit    string `json:"commit"`
+	BuildDate string `json:"build_date"`
+	Dirty     string `json:"dirty"`
+	GoVersion string `json:"go_version"`
+	Platform  string `json:"platform"`
 }
 
 type serverJSON struct {
@@ -578,6 +593,15 @@ func (a *Admin) configDump() configJSON {
 		Log: logJSON{
 			Level:  cfg.Log.Level,
 			Format: cfg.Log.Format,
+		},
+		Identity: identityJSON{
+			Name:      identity.Name(),
+			Version:   identity.Version(),
+			Commit:    identity.Commit(),
+			BuildDate: identity.BuildDate(),
+			Dirty:     identity.Dirty(),
+			GoVersion: identity.GoVersion(),
+			Platform:  identity.Platform(),
 		},
 		Rules:      make([]ruleJSON, 0, len(cfg.Rules)),
 		ConfigFile: cfg.SourcePath,

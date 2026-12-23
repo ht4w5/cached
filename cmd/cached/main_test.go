@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
 )
 
@@ -79,8 +80,8 @@ func TestVersionFlagPrintsVersion(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("%s: exit code = %d, want 0 (stderr %q)", flag, code, stderr.String())
 		}
-		if out := stdout.String(); !strings.HasPrefix(out, "cached version") {
-			t.Errorf("%s: stdout = %q, want a version line", flag, out)
+		if out, want := stdout.String(), identity.Summary()+"\n"; out != want {
+			t.Errorf("%s: stdout = %q, want %q", flag, out, want)
 		}
 	}
 }
@@ -194,6 +195,18 @@ func TestRunServesFilesAndStopsOnContextCancel(t *testing.T) {
 	}
 	if !strings.Contains(logs, `"message":"stopped"`) {
 		t.Errorf("stderr missing stopped log: %q", logs)
+	}
+	for _, want := range []string{
+		`"message":"starting"`,
+		`"version":"` + identity.Version() + `"`,
+		`"commit":"` + identity.Commit() + `"`,
+		`"dirty":"` + identity.Dirty() + `"`,
+		`"go_version":"` + identity.GoVersion() + `"`,
+		`"platform":"` + identity.Platform() + `"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("stderr missing startup identity field %s: %q", want, logs)
+		}
 	}
 }
 

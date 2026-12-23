@@ -33,6 +33,7 @@ import (
 	"github.com/VictoriaMetrics/metrics"
 
 	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
 )
 
@@ -158,6 +159,13 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 		m.set.NewGauge(fmt.Sprintf("cached_shard_reserved_bytes{shard=\"%d\"}", i),
 			m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.usage[i].Reserved) }))
 	}
+
+	// Build identity: one constant-cardinality series carrying the
+	// linker-injected build facts and derived runtime facts.
+	m.set.NewGauge(fmt.Sprintf("cached_build_info{version=%q,commit=%q,build_date=%q,dirty=%q,go_version=%q,platform=%q}",
+		identity.Version(), identity.Commit(), identity.BuildDate(),
+		identity.Dirty(), identity.GoVersion(), identity.Platform()),
+		func() float64 { return 1 })
 
 	// Ticket 10's sweep metrics (accounting drift, opt-in integrity
 	// failures), pre-registered at zero since ticket 09 so scrapes

@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/ht4w5/cached/internal/app"
+	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/httpapi"
@@ -23,10 +24,6 @@ import (
 	"github.com/ht4w5/cached/internal/infra/memorycache"
 	"github.com/ht4w5/cached/internal/infra/rules"
 )
-
-// version is overridable at build time with
-// -ldflags "-X main.version=<git describe>".
-var version = "dev"
 
 func main() {
 	os.Exit(mainExit())
@@ -81,7 +78,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *showVer {
-		fmt.Fprintln(stdout, "cached version "+version)
+		fmt.Fprintln(stdout, identity.Summary())
 		return 0
 	}
 
@@ -107,6 +104,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "cached:", err)
 		return 1
 	}
+	log.Info().
+		Str("version", identity.Version()).
+		Str("commit", identity.Commit()).
+		Str("build_date", identity.BuildDate()).
+		Str("dirty", identity.Dirty()).
+		Str("go_version", identity.GoVersion()).
+		Str("platform", identity.Platform()).
+		Msg("starting")
 	if cfg.SourcePath != "" {
 		log.Info().
 			Str("config_file", cfg.SourcePath).

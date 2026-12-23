@@ -26,19 +26,27 @@ Exact definitions: [GLOSSARY.md](GLOSSARY.md).
 Linux with Go ≥ 1.27:
 
 ```bash
-go build -o cached ./cmd/cached
+make build
 ```
 
-Stamp a version (shown by `-v/--version`):
+This builds `bin/cached` with the application identity linked in via
+`-ldflags`: version, commit, build date, and dirty flag (the `Makefile`
+also derives Go version/platform at runtime). `bin/cached -v/--version`
+prints the summary (`cached <version> <commit> <buildDate> (<goVersion>
+<platform>)`); the same identity appears in the startup log, `GET /api/config`,
+and `cached_build_info` on `/metrics`. Override `VERSION`, `COMMIT`, `DATE`,
+or `DIRTY` on the `make` command line if needed.
+
+A plain build still works, with `unknown` identity defaults:
 
 ```bash
-go build -trimpath -ldflags "-X main.version=$(git describe --always)" -o cached ./cmd/cached
+go build -o cached ./cmd/cached
 ```
 
 For containers, build a static binary and ship it on a scratch/distroless base:
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --always)" -o cached ./cmd/cached
+CGO_ENABLED=0 make build   # produces bin/cached
 ```
 
 ## Quickstart
@@ -165,7 +173,7 @@ A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it
 GET  /healthz                  readiness: the origin root answers a stat
 GET  /metrics                  Prometheus text exposition
 GET  /api/stats                decision counters, hit ratio, byte accounting, fills, latency summary
-GET  /api/config               every effective runtime value, compiled rules included
+GET  /api/config               every effective runtime value, compiled rules, identity included
 GET  /api/entries              retention dump: ?sort=bytes|hits|size|recent, ?limit=N (default 100)
 POST /api/refresh?path=<rel>   force revalidation — returns refreshed | refreshing | not_cached
 POST /api/evict?path=<rel>     drop one entry — {"evicted": true|false}
@@ -177,7 +185,8 @@ Metrics are bounded-cardinality aggregates only (no per-file series):
 `cached_request_duration_seconds` histograms, `cached_bytes_served_total{source=...}`,
 `cached_entries`, `cached_accounted_bytes` / `cached_reserved_bytes` (total and per
 shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
-counters, and the sweep findings `cached_reconcile_drift_total` /
+counters, `cached_build_info{version=...,commit=...,build_date=...,dirty=...,go_version=...,platform=...}`
+(one series), and the sweep findings `cached_reconcile_drift_total` /
 `cached_integrity_failures_total`.
 
 > **Exposure warning:** there is no authentication in v1. The design stance is a
