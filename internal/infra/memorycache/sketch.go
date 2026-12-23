@@ -14,7 +14,10 @@ package memorycache
 // requests decays to zero within a few cycles, while a key still being
 // requested re-accumulates faster than the halving removes — the
 // sketch approximates a sliding window of popularity instead of the
-// all-time counts that saturate a plain LFU.
+// all-time counts that saturate a plain LFU. Because the halving pace
+// is cells/2, the configured sketch width (and shard count, via the
+// per-shard width) controls both collision accuracy and how quickly old
+// popularity ages out.
 //
 // All methods run under the owning shard's lock; nothing here needs
 // atomics of its own.

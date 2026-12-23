@@ -426,6 +426,56 @@ func TestCheckConfigExitsZeroWithoutServing(t *testing.T) {
 	}
 }
 
+func TestCheckConfigReportsCacheCouplingWarning(t *testing.T) {
+	repo := newCLIRepo(t)
+	path := writeMainConfig(t, "server:\n  root: "+repo+"\ncache:\n  max_size: 40GiB\n  shards: 8\n  max_entry_size: 6GiB\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-c", path, "--check-config"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "config OK") {
+		t.Errorf("stdout = %q, want config OK", stdout.String())
+	}
+	warn := stderr.String()
+	for _, want := range []string{"cached: warning:", "cache.max_entry_size", "effective per-shard object limit"} {
+		if !strings.Contains(warn, want) {
+			t.Errorf("stderr = %q, want warning containing %q", warn, want)
+		}
+	}
+}
+
+func TestRunLogsCacheCouplingWarningAtStartup(t *testing.T) {
+	repo := newCLIRepo(t)
+	sock := filepath.Join(t.TempDir(), "cached.sock")
+	path := writeMainConfig(t, "server:\n  listen: unix:"+sock+"\n  root: "+repo+"\ncache:\n  max_size: 1GiB\n  shards: 32\n  max_entry_size: 1GiB\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"-c", path}, &stdout, &stderr)
+	}()
+
+	waitForServer(t, unixSocketClient(sock), "http://cached/file.txt")
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after context cancel")
+	}
+	logs := stderr.String()
+	for _, want := range []string{`"level":"warn"`, "cache.max_entry_size", "effective per-shard object limit"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("stderr = %q, want startup warning containing %q", logs, want)
+		}
+	}
+}
+
 func TestCheckConfigWithInvalidFileFails(t *testing.T) {
 	path := writeMainConfig(t, "server:\n  root: /srv/mirror\nhttp:\n  read_timeout: soonish\n")
 

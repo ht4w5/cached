@@ -19,7 +19,12 @@ const (
 	// probation gets the rest.
 	DefaultProtectedRatio = 0.80
 	// DefaultSketchWidthBits sizes the cache-wide sketch: 4 rows ×
-	// 2^bits 4-bit counters. With 32 shards that is ~16MiB total.
+	// 2^bits 4-bit counters packed two per byte, so the total footprint
+	// is ~2^(bits+1) bytes regardless of the shard count (each shard's
+	// sketch is given width_bits - ceil(log2(shards))): ~8MiB at the
+	// default 22, ~16MiB at 23. Width also sets the halving (aging)
+	// pace — cells/2 weighted additions — so widening the sketch reduces
+	// collisions and ages old popularity more slowly at the same time.
 	DefaultSketchWidthBits = 22
 	// MinSketchWidthBits keeps the sketch wide enough to be a sketch at
 	// all; MaxSketchWidthBits keeps a typo from allocating gibibytes.
@@ -325,8 +330,15 @@ func (p *wtinylfu) accessWeight(accounted int64) uint8 {
 // sketchWidthFor resolves the cache-wide sketch width into one
 // per-shard width: each shard sees about 1/shards of the keys, so the
 // per-shard sketches share the configured cell budget — the cache-wide
-// footprint stays ~4 rows × 2^widthBits × 4 bits whatever the shard
-// count, instead of multiplying it out.
+// footprint stays ~4 rows × 2^widthBits × 4 bits (~2^(widthBits+1)
+// bytes, 8MiB at 22 and 16MiB at 23) whatever the shard count, instead
+// of multiplying it out.
+//
+// The resulting per-shard width (widthBits - ceil(log2(shards)), at
+// least MinSketchWidthBits) is not only an accuracy knob: a count-min
+// sketch halves its counters every cells/2 weighted additions (see
+// sketch.go), so changing shards or width also changes the aging pace.
+// Tune width with a replay, not memory alone.
 func sketchWidthFor(widthBits, shards int) int {
 	if shards <= 1 {
 		return widthBits

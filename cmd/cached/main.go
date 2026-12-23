@@ -95,6 +95,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *checkConfig {
+		for _, warning := range cfg.Warnings {
+			fmt.Fprintln(stderr, "cached: warning:", warning)
+		}
 		fmt.Fprintln(stdout, "config OK")
 		return 0
 	}
@@ -103,6 +106,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "cached:", err)
 		return 1
+	}
+	for _, warning := range cfg.Warnings {
+		log.Warn().Msg(warning)
 	}
 	log.Info().
 		Str("version", identity.Version()).

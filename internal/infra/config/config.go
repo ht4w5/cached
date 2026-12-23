@@ -54,13 +54,17 @@ const (
 	// DefaultCacheMaxSize is the hard-cap default: 1GiB keeps the
 	// testing footprint small; production raises it (quota 32–48GiB).
 	DefaultCacheMaxSize = 1 << 30
-	// DefaultCacheMaxEntrySize is the admission-cutoff default.
+	// DefaultCacheMaxEntrySize is the admission-cutoff default. It is
+	// only effective where it fits a shard (see the warning on
+	// cache.max_entry_size versus the per-shard quota).
 	DefaultCacheMaxEntrySize = 1 << 30
 	// DefaultCacheSyncFillMax is the sync-fill cutoff default: misses at
 	// or below it fill synchronously; larger ones stream immediately
 	// (BYPASS) while one background loader fills the entry.
 	DefaultCacheSyncFillMax = 4 << 20
-	// DefaultCacheShards partitions the cache; per-shard quota = cap/shards.
+	// DefaultCacheShards partitions the cache; per-shard quota =
+	// cap/shards. That quota bounds the largest object any shard can
+	// hold, and path-hash skew can strand at most one such quota.
 	DefaultCacheShards = 32
 
 	// DefaultCacheRevalidateTTL is the freshness-window default: zero
@@ -128,6 +132,12 @@ type Config struct {
 	// SourcePath is the config file actually read; empty when the
 	// effective configuration came from flags and defaults alone.
 	SourcePath string
+
+	// Warnings lists non-fatal validation findings: settings that parse
+	// but make another setting ineffective (for example a max_entry_size
+	// larger than any shard can hold). Load never fails on warnings; the
+	// CLI logs them at warn level and --check-config prints them.
+	Warnings []string
 }
 
 // Server mirrors the YAML `server` section.
@@ -183,7 +193,10 @@ type Cache struct {
 	MaxSize int64
 
 	// MaxEntrySize is the admission cutoff: origin files larger than
-	// this are never cached (they stream, BYPASS).
+	// this are never cached (they stream, BYPASS). It cannot make an
+	// object fit a shard: the effective per-shard object limit is
+	// min(MaxEntrySize, MaxSize/Shards - key bytes - EntryOverhead);
+	// Load records a warning when MaxEntrySize exceeds that budget.
 	MaxEntrySize int64
 
 	// SyncFillMax is the sync-fill cutoff: misses at or below it fill
@@ -191,8 +204,10 @@ type Cache struct {
 	// misses stream immediately while a background loader fills.
 	SyncFillMax int64
 
-	// Shards partitions the cache; each shard owns a cap/shards byte
-	// quota with its own lock.
+	// Shards partitions the cache; each shard owns a MaxSize/Shards
+	// byte quota with its own lock. Path-hash skew can strand up to one
+	// shard's quota; fewer shards raise the largest cacheable object
+	// but also that worst-case skew bound.
 	Shards int
 
 	// WindowRatio is the window's share of each shard's quota: the
@@ -204,7 +219,12 @@ type Cache struct {
 	ProtectedRatio float64
 
 	// SketchWidthBits sizes the cache-wide frequency sketch: 4 rows
-	// of 2^bits 4-bit counters, shared across the shards.
+	// of 2^bits 4-bit counters, packed two per byte (~2^(bits+1) bytes
+	// total at power-of-two shard counts). Each shard gets widthBits -
+	// ceil(log2(shards)) bits (minimum MinSketchWidthBits), and that
+	// per-shard width also sets the sketch halving pace (cells/2
+	// weighted additions), so width trades collision accuracy against
+	// aging speed.
 	SketchWidthBits int
 
 	// AdmissionWeight selects the sketch increment per access.
@@ -620,7 +640,42 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, err
 	}
 	cfg.Rules = rules
-	return cfg, validate(cfg)
+	if err := validate(cfg); err != nil {
+		return nil, err
+	}
+	cfg.Warnings = cacheCouplingWarnings(cfg.Cache)
+	return cfg, nil
+}
+
+// EffectiveMaxEntryBytes returns the largest origin file size that can
+// ever fit one shard under the cache settings: the per-shard quota
+// (max_size/shards) minus the fixed domain.EntryOverhead. A real key's
+// path bytes reduce the budget further, so this is an upper bound.
+func EffectiveMaxEntryBytes(maxSize int64, shards int) int64 {
+	if shards < 1 || maxSize <= 0 {
+		return 0
+	}
+	limit := maxSize/int64(shards) - domain.EntryOverhead
+	if limit < 0 {
+		return 0
+	}
+	return limit
+}
+
+// cacheCouplingWarnings reports settings that parse but cannot have the
+// intended effect. max_entry_size above a shard's whole budget is the
+// shard/max-entry coupling: the reserve-before-read check refuses the
+// entry even though the admission cutoff allows it, so it streams
+// (BYPASS) without being cached.
+func cacheCouplingWarnings(c Cache) []string {
+	limit := EffectiveMaxEntryBytes(c.MaxSize, c.Shards)
+	if c.MaxEntrySize <= limit {
+		return nil
+	}
+	quota := c.MaxSize / int64(c.Shards)
+	return []string{fmt.Sprintf(
+		"cache.max_entry_size (%d bytes) exceeds the effective per-shard object limit (%d bytes = cache.max_size/cache.shards quota %d bytes - %d bytes entry overhead, before key bytes): objects larger than that cannot fit a shard and stream (BYPASS) even when max_entry_size allows them; raise cache.max_size, lower cache.shards, or lower cache.max_entry_size",
+		c.MaxEntrySize, limit, quota, domain.EntryOverhead)}
 }
 
 // resolveRules types and validates the YAML rules (ticket 07) into

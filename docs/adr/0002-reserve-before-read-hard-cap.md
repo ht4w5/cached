@@ -6,9 +6,18 @@ exceed `cache.max_size`, even transiently under concurrent fills. The cap is nev
 by `cache: always` rules (oversized always-requests fall back to BYPASS with a warn counter);
 `cache.max_entry_size` is the separate, overridable admission cutoff.
 
-The cache is sharded with per-shard quotas (cap/32) instead of a global pool: no cross-shard eviction
-machinery, at the cost of a documented worst case — path-hash skew can strand up to one shard's quota
-(~1.25GiB at a 40GiB cap). Per-shard gauges in `/metrics` expose the skew.
+The cache is sharded with per-shard quotas (`cap/shards`, default 32) instead of a global pool: no
+cross-shard eviction machinery, at the cost of a documented worst case — path-hash skew can strand up
+to one shard's quota (`cap/shards`; ~1.25GiB at 40GiB/32 or ~5GiB at 40GiB/8). Per-shard gauges in
+`/metrics` expose the skew.
+
+Because every entry is charged its key bytes + value bytes + 256 bytes (`domain.EntryOverhead`)
+against one shard's quota, the largest object any shard can ever hold is
+`cache.max_size / cache.shards - key bytes - 256`, even when `cache.max_entry_size` is larger. The
+effective max object is therefore `min(cache.max_entry_size, cache.max_size / cache.shards - key
+bytes - 256)`. `--check-config` and startup warn when `cache.max_entry_size` exceeds the per-shard
+budget (ignoring key bytes, so the warning is conservative); reducing `cache.shards` or raising
+`cache.max_size` raises that budget, at the cost of a larger worst-case stranding bound.
 
 Consequences: under pressure a background fill may be silently dropped — the entry never materializes.
 This is deliberate: the client already received a streamed copy, so correctness is unaffected while the

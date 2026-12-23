@@ -480,6 +480,92 @@ cache:
 	}
 }
 
+func TestEffectiveMaxEntryBytes(t *testing.T) {
+	// Per-shard quota minus the fixed entry overhead; key bytes are a
+	// caller-side deduction, so this is the upper bound.
+	if got, want := EffectiveMaxEntryBytes(40<<30, 8), int64(5<<30-256); got != want {
+		t.Errorf("EffectiveMaxEntryBytes(40GiB, 8) = %d, want %d", got, want)
+	}
+	if got, want := EffectiveMaxEntryBytes(40<<30, 32), int64(1280<<20-256); got != want {
+		t.Errorf("EffectiveMaxEntryBytes(40GiB, 32) = %d, want %d", got, want)
+	}
+	if got := EffectiveMaxEntryBytes(1<<10, 32); got != 0 {
+		t.Errorf("EffectiveMaxEntryBytes(tiny cap) = %d, want 0 (quota below overhead)", got)
+	}
+}
+
+func TestLoadWarnsWhenMaxEntryExceedsPerShardLimit(t *testing.T) {
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  shards: 8
+  max_entry_size: 6GiB
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("warnings = %v, want exactly one max_entry_size warning", cfg.Warnings)
+	}
+	w := cfg.Warnings[0]
+	for _, want := range []string{
+		"cache.max_entry_size",
+		"effective per-shard object limit",
+		"6442450944 bytes",
+		"5368708864 bytes",
+		"cache.max_size/cache.shards quota 5368709120 bytes",
+		"entry overhead",
+		"BYPASS",
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warning = %q, want containing %q", w, want)
+		}
+	}
+}
+
+func TestLoadNoCacheWarningWhenMaxEntryFitsPerShardLimit(t *testing.T) {
+	// 40GiB/8 shards gives a 5GiB shard; 4GiB max entry fits even after
+	// the 256-byte overhead with room for any real key.
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  shards: 8
+  max_entry_size: 4GiB
+`)
+
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none when max_entry_size fits the shard quota", cfg.Warnings)
+	}
+}
+
+func TestLoadWarnsAtPerShardBudgetBoundary(t *testing.T) {
+	// 5GiB/1 shard quota is 5368709120 bytes; the fixed-overhead
+	// ceiling is 5368708864. One byte above warns; the ceiling itself
+	// does not (real key bytes still reduce it, as the warning says).
+	for _, tt := range []struct {
+		maxEntry string
+		wantWarn bool
+	}{
+		{"5368708864", false},
+		{"5368708865", true},
+	} {
+		path := writeConfig(t, "cache:\n  max_size: 5GiB\n  shards: 1\n  max_entry_size: "+tt.maxEntry+"\n")
+		cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+		if err != nil {
+			t.Fatalf("Load(max_entry=%s): %v", tt.maxEntry, err)
+		}
+		if got := len(cfg.Warnings) > 0; got != tt.wantWarn {
+			t.Errorf("max_entry=%s warnings=%v, wantWarn=%v", tt.maxEntry, cfg.Warnings, tt.wantWarn)
+		}
+	}
+}
+
 func TestLoadCacheDefaults(t *testing.T) {
 	cfg, err := Load(writeConfig(t, ""), CLI{Root: "/srv/mirror"})
 	if err != nil {

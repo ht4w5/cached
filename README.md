@@ -185,6 +185,33 @@ under bursty allocation — the container limit (layer 3) exists precisely becau
 that. [deploy/docker-compose.yml](deploy/docker-compose.yml) shows all three layers
 in one file, commented.
 
+### Per-shard object limit, skew, and sketch sizing
+
+Several cache knobs interact and should be tuned together:
+
+- **Effective max object size.** Each shard owns a `cache.max_size / cache.shards`
+  byte quota, and an entry is charged its key bytes + origin value bytes + 256
+  bytes fixed entry overhead (`domain.EntryOverhead`). The largest object any shard
+  can hold is therefore
+  `min(cache.max_entry_size, cache.max_size / cache.shards - key bytes - 256)`.
+  A file above the effective limit streams (`BYPASS`) even when `max_entry_size`
+  allows it; `cache: always` likewise never bypasses the per-shard quota or the
+  hard cap. Startup logs a warning at `warn` level and `--check-config` prints the
+  same warning when `max_entry_size` exceeds the per-shard budget (the warning
+  ignores key bytes, so real keys reduce the budget slightly further).
+- **Shard skew trade-off.** Path-hash skew can strand at most one shard's quota
+  (`cache.max_size / cache.shards`; e.g. 1.25GiB at 40GiB/32 and 5GiB at 40GiB/8).
+  Fewer shards raise the largest cacheable object and that worst-case strand; more
+  shards lower the skew bound but also lower the per-shard object limit. The
+  per-shard accounted/reserved gauges in `/metrics` expose skew.
+- **Sketch width sets accuracy and aging.** `cache.sketch_width_bits` sizes the
+  cache-wide 4-bit frequency sketch (4 rows × `2^bits` counters, packed two per
+  byte → `~2^(bits+1)` bytes total: ~8MiB at the default 22, ~16MiB at 23). Each
+  shard gets `sketch_width_bits - ceil(log2(shards))` bits, minimum 4. Because the
+  sketch halves counters every `cells/2` weighted additions, the per-shard width
+  also controls the aging pace: a wider sketch reduces collisions but ages old
+  popularity more slowly. Tune width with a replay, not memory footprint alone.
+
 ## Admin API
 
 A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it, and
