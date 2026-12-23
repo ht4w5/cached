@@ -7,7 +7,7 @@ the full decision lifecycle end to end.
 
 **Blocked by:** 08 (autoindex), 10 (reconcile + integrity sweeps — completes the feature set).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] `go test -race ./...` fully green; `go vet ./...` clean
 - [x] Benchmarks: hit path ≤ 1 alloc/op (headers only); miss path dominated by the origin read; rules matcher scan negligible
@@ -65,3 +65,7 @@ bounds. The miss-ratio assertion also organically caught a bench fixture whose c
 `log.level: warn` hid the sweeper's Info startup lines (now `info`); the E2E helper passed
 the URL to curl twice (`"$@" "$1"`) — fixed. The 30GiB-prod-scale numbers are ticket 12's
 story (README/deploy); this ticket proves the invariant shape.
+
+## Answer
+
+Verification pass merged to `spec/cached` in merge commit `8e2cdcd` ("merge: ticket 11 — verification pass"). All checklist items proven with failing-capable assertions, not decorative reports: hit path 1 alloc/op (PLAN target holds; full serving hit 10 allocs vs net/http's own 7 baseline); miss dominated 12,200× by the origin read; 20-rule scan 311ns/0 allocs. Soak (cap 512MiB, GOMEMLIMIT 2560MiB, integrity ON, ~60 reconcile + ~24 integrity cadences): RSS flat ~904MiB after warm-up, accounted+reserved ≤ cap at every scrape, drift 0, integrity 0, 739,999 responses CRC32C-verified. E2E script `scripts/e2e.sh`: 56 passed / 0 failed, autoindex json byte-matches the committed nginx goldens. No product bugs found; full evidence in `docs/verification.md`.

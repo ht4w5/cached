@@ -9,7 +9,7 @@ and the admin-exposure warning.
 **Blocked by:** 09 (admin API — README documents its exposure), 10 (integrity knobs belong in the example
 config).
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] nginx example configs: Unix-socket + TCP upstreams, keepalive, h2c upstream (`proxy_http_version 2`, nginx ≥1.29.4; older-nginx 1.1 fallback in comments), `proxy_buffering off`, generous read timeout, optional `Cached-Status` access-log snippet
 - [x] docker compose: static-binary image, read-only root mount, socket dir bind for host nginx, `GOMEMLIMIT` env, container memory limit — with comments explaining each layer and the ordering `max_size < GOMEMLIMIT < container limit`
@@ -89,3 +89,7 @@ quickstart, nginx wiring for both listen modes, the three-layer memory scheme, t
 no-auth/exposure warning, and the `Cached-Status` spot-check. Every artifact was cross-checked against a
 real run of the built binary (transcript gist above) including `--check-config` exit 0 on the example.
 No Go code touched; gates green.
+
+## Answer
+
+Deploy artifacts + README merged to `spec/cached` in merge commit `e6ef181` ("merge: ticket 12 — deploy artifacts + README"); all artifacts cross-checked against a live run of the merged binary (`--check-config` exit 0, all four GLOSSARY decisions observed live, admin shapes match, Unix socket mode 0660 confirmed). Divergences from PLAN prose recorded and justified in `## Comments` (nginx `log_format` moved to http context — PLAN's server-block placement is invalid; example admin.listen kept loopback consistent with the exposure warning). Ticket 10's follow-up landed: the three sweep keys are in `config.example.yaml` at code defaults.
