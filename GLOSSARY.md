@@ -81,6 +81,12 @@ _Avoid_: "fetch", "prefetch"
 The background task of an async fill; concurrent requests for the same path stream independently and share at most one loader.
 _Avoid_: "worker", "job"
 
+### Origin
+
+**Allowed prefix**:
+An absolute filesystem path prefix that a symlink inside the served tree may resolve into, in addition to the repository root. Configured under `server.allowed_prefixes`; never a URL namespace (requests always start at the root), and a symlink resolving outside every allowed prefix is absent.
+_Avoid_: "extra root", "alias" for the configuration concept.
+
 ### Policy
 
 **Rule**:

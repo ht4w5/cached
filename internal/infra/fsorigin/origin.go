@@ -1,8 +1,12 @@
-// Package fsorigin implements domain.FileSource over a set of os.Roots,
-// so all origin access is confined by construction: absolute names,
-// traversal, and symlink escapes are rejected by the operating-system
-// layer, never by string checks of our own. Symlinks may resolve into
-// the repository root or into any explicitly allowed path prefix.
+// Package fsorigin implements domain.FileSource over a set of os.Roots.
+// Normal paths are opened directly inside the repository root's os.Root.
+// When a symlink leaves that root (Go's os.Root rejects absolute symlinks
+// even when they point back inside), a component-wise resolver maps the
+// target onto the repository root or a configured allowed prefix, and
+// every actual filesystem operation still runs through that mount's
+// os.Root. Path traversal and symlink escapes outside the configured
+// root and allowed prefixes therefore remain impossible at the OS layer;
+// path logic only selects which confined mount and relative name to use.
 package fsorigin
 
 import (
@@ -11,15 +15,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/ht4w5/cached/internal/domain"
 )
-
-// maxSymlinkHops mirrors Linux's usual symlink chain limit so a loop
-// classifies as not-found instead of spinning forever.
-const maxSymlinkHops = 40
 
 // os.Root rejects escapes with unexported sentinel errors ("path escapes
 // from parent", "empty path"). Capture their singletons once by probing a
@@ -67,19 +66,19 @@ func classify(err error) error {
 }
 
 // mount is one confined directory tree: the repository root or an
-// allowed symlink-target prefix. aliases holds the absolute component
-// spellings (configured and canonical) that name this mount's root.
+// allowed prefix. canonical is its resolved absolute component path;
+// aliases holds every configured and canonical spelling that names it.
 type mount struct {
 	root      *os.Root
-	canonical []string // canonical absolute components of the mount root
-	aliases   [][]string
+	canonical components
+	aliases   []components
 }
 
 // Origin is a domain.FileSource backed by one repository root plus
 // optional allowed symlink-target prefixes.
 type Origin struct {
-	mounts    []*mount
-	rootAlias []string // canonical absolute component path of the root
+	mounts        []*mount
+	canonicalRoot components
 }
 
 // compile-time interface check.
@@ -94,61 +93,60 @@ func New(path string, allowedPrefixes ...string) (*Origin, error) {
 	}
 	o := &Origin{}
 	byCanonical := make(map[string]int)
-
-	add := func(prefix string, isRoot bool) error {
-		abs, err := filepath.Abs(prefix)
-		if err != nil {
-			return err
+	addMount := func(m *mount, canonicalKey string) {
+		if idx, ok := byCanonical[canonicalKey]; ok {
+			_ = m.root.Close()
+			o.mounts[idx].aliases = addAliasComponents(o.mounts[idx].aliases, m.aliases...)
+			return
 		}
-		abs = filepath.Clean(abs)
-		r, err := os.OpenRoot(abs)
-		if err != nil {
-			if isRoot {
-				return fmt.Errorf("open origin root %s: %w", prefix, err)
-			}
-			return fmt.Errorf("open allowed prefix %s: %w", prefix, err)
-		}
-		canonical := abs
-		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-			canonical = filepath.Clean(resolved)
-		}
-		aliases := addAliases(nil, abs, canonical)
-		if idx, ok := byCanonical[canonical]; ok {
-			_ = r.Close()
-			o.mounts[idx].aliases = addAliasComponents(o.mounts[idx].aliases, aliases...)
-			if isRoot {
-				o.rootAlias = splitAbs(canonical)
-			}
-			return nil
-		}
-		idx := len(o.mounts)
-		o.mounts = append(o.mounts, &mount{
-			root:      r,
-			canonical: splitAbs(canonical),
-			aliases:   aliases,
-		})
-		byCanonical[canonical] = idx
-		if isRoot {
-			o.rootAlias = splitAbs(canonical)
-		}
-		return nil
+		byCanonical[canonicalKey] = len(o.mounts)
+		o.mounts = append(o.mounts, m)
 	}
 
-	if err := add(path, true); err != nil {
-		o.Close()
-		return nil, err
+	rootMount, rootKey, err := openMount(path)
+	if err != nil {
+		return nil, fmt.Errorf("open origin root %s: %w", path, err)
 	}
+	addMount(rootMount, rootKey)
+	o.canonicalRoot = rootMount.canonical
+
 	for _, prefix := range allowedPrefixes {
 		if prefix == "" {
 			o.Close()
 			return nil, fmt.Errorf("open allowed prefix: empty path")
 		}
-		if err := add(prefix, false); err != nil {
+		m, key, err := openMount(prefix)
+		if err != nil {
 			o.Close()
-			return nil, err
+			return nil, fmt.Errorf("open allowed prefix %s: %w", prefix, err)
 		}
+		addMount(m, key)
 	}
 	return o, nil
+}
+
+// openMount opens one confined directory and records both the configured
+// absolute spelling and its canonical resolved spelling as aliases.
+func openMount(prefix string) (*mount, string, error) {
+	abs, err := filepath.Abs(prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	abs = filepath.Clean(abs)
+	r, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, "", err
+	}
+	canonical := abs
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		canonical = filepath.Clean(resolved)
+	}
+	m := &mount{
+		root:      r,
+		canonical: splitAbsPath(canonical),
+		aliases:   addAliases(nil, abs, canonical),
+	}
+	return m, canonical, nil
 }
 
 // Close releases every open root directory handle.
@@ -162,228 +160,32 @@ func (o *Origin) Close() error {
 	return first
 }
 
-// splitAbs splits an absolute cleaned path into its components; the
-// filesystem root itself is the empty component list.
-func splitAbs(p string) []string {
-	p = filepath.Clean(p)
-	if p == "/" || p == "." || p == "" {
-		return nil
+// performAt runs one confined origin operation: the fast path uses the
+// repository root's os.Root directly; on an escape error it resolves the
+// symlink chain onto an allowed mount and retries there.
+func performAt[T any](o *Origin, n string, op func(*os.Root, string) (T, error)) (T, error) {
+	out, err := op(o.mounts[0].root, rootName(n))
+	if err == nil {
+		return out, nil
 	}
-	p = strings.TrimPrefix(p, "/")
-	if p == "" {
-		return nil
+	var zero T
+	if !isEscape(err) {
+		return zero, classify(err)
 	}
-	return strings.Split(p, "/")
+	target, err := o.resolveSymlinks(n)
+	if err != nil {
+		return zero, err
+	}
+	out, err = op(o.mounts[target.mount].root, rootName(target.relativePath()))
+	if err != nil {
+		return zero, classify(err)
+	}
+	return out, nil
 }
 
-func sameComponents(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func addAliasComponents(aliases [][]string, more ...[]string) [][]string {
-	for _, alias := range more {
-		dup := false
-		for _, existing := range aliases {
-			if sameComponents(existing, alias) {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			aliases = append(aliases, alias)
-		}
-	}
-	return aliases
-}
-
-func addAliases(aliases [][]string, paths ...string) [][]string {
-	for _, p := range paths {
-		aliases = addAliasComponents(aliases, splitAbs(p))
-	}
-	return aliases
-}
-
-// match reports the longest mount alias that prefixes stack, with the
-// stack-relative path inside that mount.
-func (o *Origin) match(stack []string) (int, []string, bool) {
-	best, bestLen := -1, -1
-	for i, m := range o.mounts {
-		for _, alias := range m.aliases {
-			if len(alias) > len(stack) || len(alias) <= bestLen {
-				continue
-			}
-			ok := true
-			for j := range alias {
-				if stack[j] != alias[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				best = i
-				bestLen = len(alias)
-			}
-		}
-	}
-	if best < 0 {
-		return -1, nil, false
-	}
-	return best, stack[bestLen:], true
-}
-
-// isAliasPrefix reports whether stack is a proper lexical prefix of some
-// allowed mount alias (a path still being built toward an allowed root).
-func (o *Origin) isAliasPrefix(stack []string) bool {
-	for _, m := range o.mounts {
-		for _, alias := range m.aliases {
-			if len(stack) >= len(alias) {
-				continue
-			}
-			ok := true
-			for j := range stack {
-				if stack[j] != alias[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (o *Origin) stackAllowed(stack []string) bool {
-	if _, _, ok := o.match(stack); ok {
-		return true
-	}
-	return o.isAliasPrefix(stack)
-}
-
-// resolve expands symlinks by hand through confined Root operations and
-// returns the mount index and root-relative path of the final target.
-// Absolute symlink targets are mapped onto an allowed mount alias;
-// targets outside every allowed prefix are rejected. The resolver only
-// ever Lstat/Readlinks through a mount's os.Root, so the unconfined host
-// tree is never touched.
-func (o *Origin) resolve(name string) (int, string, error) {
-	if strings.HasPrefix(name, "/") {
-		return 0, "", fs.ErrNotExist
-	}
-	// The original URL-relative name must not climb above the root; a
-	// symlink target is allowed to climb because it is resolved against
-	// the filesystem path it names.
-	depth := 0
-	for _, c := range strings.Split(name, "/") {
-		switch c {
-		case "", ".":
-		case "..":
-			if depth == 0 {
-				return 0, "", fs.ErrNotExist
-			}
-			depth--
-		default:
-			depth++
-		}
-	}
-
-	stack := append([]string(nil), o.rootAlias...)
-	pending := strings.Split(name, "/")
-	hops := 0
-	for len(pending) > 0 {
-		c := pending[0]
-		pending = pending[1:]
-		switch c {
-		case "", ".":
-			continue
-		case "..":
-			if len(stack) == 0 {
-				return 0, "", fs.ErrNotExist
-			}
-			stack = stack[:len(stack)-1]
-			if !o.stackAllowed(stack) {
-				return 0, "", fs.ErrNotExist
-			}
-			continue
-		}
-
-		candidate := make([]string, len(stack)+1)
-		copy(candidate, stack)
-		candidate[len(stack)] = c
-		mi, rel, under := o.match(candidate)
-		if !under {
-			if !o.isAliasPrefix(candidate) {
-				return 0, "", fs.ErrNotExist
-			}
-			stack = candidate
-			continue
-		}
-		m := o.mounts[mi]
-		// Normalize the virtual stack to the mount's canonical spelling:
-		// an absolute target may have named the mount through a symlinked
-		// configured alias, but relative symlinks inside the mount must
-		// resolve from the real filesystem location.
-		canonicalCandidate := make([]string, 0, len(m.canonical)+len(rel))
-		canonicalCandidate = append(canonicalCandidate, m.canonical...)
-		canonicalCandidate = append(canonicalCandidate, rel...)
-		if len(rel) == 0 {
-			// The candidate is exactly a mount root: always a directory.
-			stack = canonicalCandidate
-			continue
-		}
-		relStr := strings.Join(rel, "/")
-		fi, err := m.root.Lstat(relStr)
-		if err != nil {
-			return 0, "", classify(err)
-		}
-		if fi.Mode()&fs.ModeSymlink != 0 {
-			hops++
-			if hops > maxSymlinkHops {
-				return 0, "", fs.ErrNotExist
-			}
-			target, err := m.root.Readlink(relStr)
-			if err != nil {
-				return 0, "", classify(err)
-			}
-			if strings.HasPrefix(target, "/") {
-				stack = nil // absolute target restarts at filesystem root
-			}
-			// A relative target resolves against the link's parent,
-			// which is already stack (c was never appended).
-			parts := strings.Split(target, "/")
-			next := make([]string, 0, len(parts)+len(pending))
-			next = append(next, parts...)
-			next = append(next, pending...)
-			pending = next
-			continue
-		}
-		// Every non-final component must be a directory; preserving
-		// trailing empty components makes "file/" fail here too.
-		if len(pending) > 0 && !fi.IsDir() {
-			return 0, "", fs.ErrNotExist
-		}
-		stack = canonicalCandidate
-	}
-
-	mi, rel, under := o.match(stack)
-	if !under {
-		return 0, "", fs.ErrNotExist
-	}
-	return mi, strings.Join(rel, "/"), nil
-}
-
-// name maps a root-relative name to os.Root's language. The empty name
-// refers to the mount root itself (".").
-func name(n string) string {
+// rootName maps a root-relative name to os.Root's language. The empty
+// name refers to the mount root itself (".").
+func rootName(n string) string {
 	if n == "" {
 		return "."
 	}
@@ -391,69 +193,34 @@ func name(n string) string {
 }
 
 func (o *Origin) Open(n string) (domain.File, error) {
-	f, err := o.mounts[0].root.Open(name(n))
-	if err == nil {
+	return performAt(o, n, func(r *os.Root, rel string) (domain.File, error) {
+		f, err := r.Open(rel)
+		if err != nil {
+			return nil, err
+		}
 		return file{f}, nil
-	}
-	if !isEscape(err) {
-		return nil, classify(err)
-	}
-	mi, rel, rerr := o.resolve(n)
-	if rerr != nil {
-		return nil, rerr
-	}
-	f, err = o.mounts[mi].root.Open(name(rel))
-	if err != nil {
-		return nil, classify(err)
-	}
-	return file{f}, nil
+	})
 }
 
 func (o *Origin) Stat(n string) (domain.FileStat, error) {
-	fi, err := o.mounts[0].root.Stat(name(n))
-	if err == nil {
+	return performAt(o, n, func(r *os.Root, rel string) (domain.FileStat, error) {
+		fi, err := r.Stat(rel)
+		if err != nil {
+			return domain.FileStat{}, err
+		}
 		return statOf(fi), nil
-	}
-	if !isEscape(err) {
-		return domain.FileStat{}, classify(err)
-	}
-	mi, rel, rerr := o.resolve(n)
-	if rerr != nil {
-		return domain.FileStat{}, rerr
-	}
-	fi, err = o.mounts[mi].root.Stat(name(rel))
-	if err != nil {
-		return domain.FileStat{}, classify(err)
-	}
-	return statOf(fi), nil
+	})
 }
 
 func (o *Origin) ReadDir(n string) ([]fs.DirEntry, error) {
-	entries, err := readDirAt(o.mounts[0].root, name(n))
-	if err == nil {
-		return entries, nil
-	}
-	if !isEscape(err) {
-		return nil, classify(err)
-	}
-	mi, rel, rerr := o.resolve(n)
-	if rerr != nil {
-		return nil, rerr
-	}
-	entries, err = readDirAt(o.mounts[mi].root, name(rel))
-	if err != nil {
-		return nil, classify(err)
-	}
-	return entries, nil
-}
-
-func readDirAt(r *os.Root, rel string) ([]fs.DirEntry, error) {
-	f, err := r.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return f.ReadDir(-1)
+	return performAt(o, n, func(r *os.Root, rel string) ([]fs.DirEntry, error) {
+		f, err := r.Open(rel)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return f.ReadDir(-1)
+	})
 }
 
 // file adapts *os.File to domain.File: the handle's own Stat describes the

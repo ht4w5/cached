@@ -217,3 +217,35 @@ func TestSymlinkedAllowedPrefixCanonicalTraversal(t *testing.T) {
 		t.Errorf("name/up content = %q, want %q", got, "canonical target")
 	}
 }
+
+// TestAbsoluteTargetThroughSymlinkedAncestor covers a physically allowed
+// target whose spelling traverses an unrelated symlinked ancestor outside
+// the allowed prefixes: canonical mapping must still land on the allowed
+// mount instead of rejecting the spelling.
+func TestAbsoluteTargetThroughSymlinkedAncestor(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	disk := filepath.Join(base, "disk")
+	spool := filepath.Join(disk, "spool0")
+	alias := filepath.Join(base, "alias")
+
+	writeTestFile(t, filepath.Join(spool, "pkg.deb"), "through alias")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(disk, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(alias, "spool0", "pkg.deb"), filepath.Join(root, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+
+	o, err := New(root, spool)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer o.Close()
+	if got := readFileString(t, o, "pkg"); got != "through alias" {
+		t.Errorf("pkg content = %q, want %q", got, "through alias")
+	}
+}
