@@ -103,11 +103,7 @@ func newBenchStack(tb testing.TB, o benchOptions) *benchStack {
 		tb.Fatalf("memorycache.New: %v", err)
 	}
 	files := app.NewFileServer(origin, cache, o.maxEntrySize, o.syncFillMax, o.revalidateTTL, o.ruleSet)
-	tb.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = files.Shutdown(ctx)
-	})
+	tb.Cleanup(files.Shutdown)
 	return &benchStack{
 		files:   files,
 		handler: NewHandler(files),

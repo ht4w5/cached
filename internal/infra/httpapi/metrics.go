@@ -53,8 +53,11 @@ var servingDecisions = []domain.Decision{
 	domain.DecisionHit, domain.DecisionMiss, domain.DecisionBypass, domain.DecisionStale,
 }
 
-// decisionLabel is a decision's metric-label form: the GLOSSARY value
-// in lower case.
+// decisionLabel is a decision's metric-label form: the decision
+// value lowercased, as the spec fixes the histogram labels (user
+// story 24: "labeled by decision (hit|miss|bypass|stale)"). The
+// Cached-Status header carries the GLOSSARY value verbatim; only the
+// Prometheus labels use the lowercase form.
 func decisionLabel(d domain.Decision) string {
 	return strings.ToLower(string(d))
 }
@@ -137,7 +140,11 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 		domain.RuleNeverBypass, domain.RuleForcedAdmission,
 		domain.RuleForcedFill, domain.RuleAlwaysCapRefusal,
 	} {
-		m.ruleDecision[kind] = m.set.NewCounter(fmt.Sprintf("cached_rule_decisions_total{decision=%q}", kind))
+		// The label is `kind`, not `decision`: these counters label
+		// GLOSSARY rule-decision kinds, leaving `decision` to the serving
+		// decisions (hit|miss|bypass|stale) the responses and latency
+		// series carry.
+		m.ruleDecision[kind] = m.set.NewCounter(fmt.Sprintf("cached_rule_decisions_total{kind=%q}", kind))
 	}
 
 	// Accounting state: gauges read the stashed snapshot, refreshed

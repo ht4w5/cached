@@ -46,8 +46,8 @@ type adminFixture struct {
 
 // newAdminFixture composes the stack the way cmd/cached does: the
 // configuration (YAML body, or flags and defaults when empty) drives
-// the cache, the compiled rules, and both routers. The fixture
-// repository is the one from handler_test.go.
+// the cache, the compiled rules, the autoindex mode, and both routers.
+// The fixture repository is the one from handler_test.go.
 func newAdminFixture(t *testing.T, cfgYAML string) *adminFixture {
 	t.Helper()
 	root := newFixtureRepo(t)
@@ -87,9 +87,9 @@ func newAdminFixture(t *testing.T, cfgYAML string) *adminFixture {
 	if err != nil {
 		t.Fatalf("rules.Compile: %v", err)
 	}
-	files := app.NewFileServer(src, cache, cfg.Cache.MaxEntrySize,
-		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet)
-	t.Cleanup(func() { drainLoaders(files) })
+	files := app.NewFileServerWithAutoIndex(src, cache, cfg.Cache.MaxEntrySize,
+		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
+	t.Cleanup(func() { stopLoaders(files) })
 
 	m := NewMetrics(cache)
 	var logbuf bytes.Buffer
@@ -534,19 +534,19 @@ rules:
 
 	// Decision counters, exactly the traffic driven above.
 	for name, want := range map[string]float64{
-		`cached_responses_total{decision="hit"}`:                     1,
-		`cached_responses_total{decision="miss"}`:                    1,
-		`cached_responses_total{decision="bypass"}`:                  1,
-		`cached_responses_total{decision="stale"}`:                   1,
-		`cached_bytes_served_total{source="cache"}`:                  float64(fileSize + fileSize + 500),
-		`cached_bytes_served_total{source="disk"}`:                   15,
-		`cached_fills_total{mode="sync"}`:                            2,
-		`cached_fills_total{mode="async"}`:                           0,
-		`cached_evictions_total`:                                     0,
-		`cached_rule_decisions_total{decision="never_bypass"}`:       1,
-		`cached_rule_decisions_total{decision="forced_admission"}`:   0,
-		`cached_rule_decisions_total{decision="forced_fill"}`:        0,
-		`cached_rule_decisions_total{decision="always_cap_refusal"}`: 0,
+		`cached_responses_total{decision="hit"}`:                 1,
+		`cached_responses_total{decision="miss"}`:                1,
+		`cached_responses_total{decision="bypass"}`:              1,
+		`cached_responses_total{decision="stale"}`:               1,
+		`cached_bytes_served_total{source="cache"}`:              float64(fileSize + fileSize + 500),
+		`cached_bytes_served_total{source="disk"}`:               15,
+		`cached_fills_total{mode="sync"}`:                        2,
+		`cached_fills_total{mode="async"}`:                       0,
+		`cached_evictions_total`:                                 0,
+		`cached_rule_decisions_total{kind="never_bypass"}`:       1,
+		`cached_rule_decisions_total{kind="forced_admission"}`:   0,
+		`cached_rule_decisions_total{kind="forced_fill"}`:        0,
+		`cached_rule_decisions_total{kind="always_cap_refusal"}`: 0,
 		`cached_entries`:                  1,
 		`cached_accounted_bytes`:          float64(accountedFor("file.txt", 500)),
 		`cached_reserved_bytes`:           0,
@@ -742,6 +742,39 @@ func TestAdminEntriesEmptyCacheDumpsEmptyArray(t *testing.T) {
 	}
 	if !strings.Contains(body, `"entries": [`) || strings.Contains(body, `"entries": null`) {
 		t.Errorf("empty dump body = %q, want an empty JSON array, not null", body)
+	}
+}
+
+func TestAdminEntriesReportAdmissionAge(t *testing.T) {
+	// Spec story 30 lists "age" among the dump's facts: an entry
+	// records its admission once, at the commit that stores it, and
+	// the dump exposes it as age_seconds — whole seconds since
+	// admission, additive to the existing fields. The age is decoded
+	// through a test-local view with a pointer field so the assertion
+	// itself is the red: pre-fix, the field simply is not there.
+	f := newAdminFixture(t, "")
+
+	mainGet(t, f, "/file.txt") // MISS: commits one entry
+
+	_, body := adminGet(t, f.admin.URL+"/api/entries")
+	var dump struct {
+		Entries []struct {
+			Key        string `json:"key"`
+			AgeSeconds *int64 `json:"age_seconds"`
+		} `json:"entries"`
+	}
+	decodeJSON(t, "/api/entries", body, &dump)
+	if len(dump.Entries) != 1 {
+		t.Fatalf("dump returned %d entries, want the one committed file", len(dump.Entries))
+	}
+	if dump.Entries[0].Key != "file.txt" {
+		t.Fatalf("dump key = %q, want file.txt", dump.Entries[0].Key)
+	}
+	if dump.Entries[0].AgeSeconds == nil {
+		t.Fatalf("entry has no age_seconds field — the dump must expose the admission age (spec story 30): %s", body)
+	}
+	if *dump.Entries[0].AgeSeconds < 0 {
+		t.Errorf("fresh entry age_seconds = %d, want a non-negative count", *dump.Entries[0].AgeSeconds)
 	}
 }
 
@@ -987,6 +1020,123 @@ func TestAPIEvictAndFlushAreObservableThroughServing(t *testing.T) {
 	}
 	if allow := resp.Header.Get("Allow"); allow != http.MethodPost {
 		t.Errorf("Allow = %q, want POST", allow)
+	}
+}
+
+func TestAPIEvictListingAddressedBySlashPath(t *testing.T) {
+	// GLOSSARY's Entry covers listings, and a ?path= with a trailing
+	// slash addresses one — files never end in "/", and the 301
+	// machinery guarantees the slash form for directories: evicting
+	// a cached listing reports evicted: true, the next GET regenerates
+	// it (MISS), and the root listing is addressed the same way. A
+	// dir path without the slash is the file-key form and does not
+	// address the listing.
+	f := newAdminFixture(t, "")
+
+	if r, _ := mainGet(t, f, "/sub/"); r.Header.Get("Cached-Status") != "MISS" {
+		t.Fatalf("first GET /sub/: %q, want MISS", r.Header.Get("Cached-Status"))
+	}
+	if r, _ := mainGet(t, f, "/sub/"); r.Header.Get("Cached-Status") != "HIT" {
+		t.Fatalf("second GET /sub/: %q, want HIT", r.Header.Get("Cached-Status"))
+	}
+
+	resp, body := adminPost(t, f.admin.URL+"/api/evict?path="+urlQueryEscape("/sub/"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("evict listing: status %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var ev evictJSON
+	decodeJSON(t, "evict listing", body, &ev)
+	if !ev.Evicted || ev.Path != "/sub/" {
+		t.Errorf("evict listing body = %+v, want {/sub/ true}", ev)
+	}
+
+	// The evicted listing regenerates on the next request: MISS.
+	if r, _ := mainGet(t, f, "/sub/"); r.Header.Get("Cached-Status") != "MISS" {
+		t.Errorf("GET /sub/ after evict: %q, want MISS (regenerated)", r.Header.Get("Cached-Status"))
+	}
+
+	// An uncached listing reports false, and the slash-less form is
+	// the file-key form: neither addresses the (now re-cached)
+	// listing, so neither reports true.
+	mainGet(t, f, "/sub/") // re-cache the listing for the negative forms
+	for _, path := range []string{"/no-such-dir/", "/sub"} {
+		resp, body = adminPost(t, f.admin.URL+"/api/evict?path="+urlQueryEscape(path))
+		decodeJSON(t, "evict "+path, body, &ev)
+		if ev.Evicted {
+			t.Errorf("evict %q reports true, want false (not a cached key in that form)", path)
+		}
+	}
+	// The listing survived the negative forms.
+	if r, _ := mainGet(t, f, "/sub/"); r.Header.Get("Cached-Status") != "HIT" {
+		t.Errorf("GET /sub/ after negative evicts: %q, want HIT", r.Header.Get("Cached-Status"))
+	}
+
+	// The root listing is addressed the same way.
+	if r, _ := mainGet(t, f, "/"); r.Header.Get("Cached-Status") != "MISS" {
+		t.Fatalf("first GET /: %q, want MISS", r.Header.Get("Cached-Status"))
+	}
+	resp, body = adminPost(t, f.admin.URL+"/api/evict?path="+urlQueryEscape("/"))
+	decodeJSON(t, "evict root listing", body, &ev)
+	if !ev.Evicted {
+		t.Error("evict root listing reports false, want true")
+	}
+}
+
+func TestAPIRefreshListingCachedAndNotCached(t *testing.T) {
+	f := newAdminFixture(t, "")
+
+	// Uncached listing: not_cached, a no-op by contract — no fill.
+	resp, body := adminPost(t, f.admin.URL+"/api/refresh?path="+urlQueryEscape("/sub/"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh uncached listing: status %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+	var got refreshJSON
+	decodeJSON(t, "refresh uncached listing", body, &got)
+	if got.Status != "not_cached" {
+		t.Fatalf("refresh uncached listing status = %q, want not_cached", got.Status)
+	}
+	if st := f.cache.Stats(); st.Entries != 0 || st.SyncFills != 0 {
+		t.Errorf("uncached listing refresh did work: entries %d sync fills %d, want none", st.Entries, st.SyncFills)
+	}
+
+	// Cached, unchanged directory: refreshed — confirmed with no
+	// re-render (the listing fill count stays at one), and the next
+	// GET serves the HIT.
+	mainGet(t, f, "/sub/") // MISS: the one listing fill (listings fill synchronously)
+	if st := f.cache.Stats(); st.SyncFills != 1 {
+		t.Fatalf("listing GET fill count = %d, want 1", st.SyncFills)
+	}
+	resp, body = adminPost(t, f.admin.URL+"/api/refresh?path="+urlQueryEscape("/sub/"))
+	decodeJSON(t, "refresh unchanged listing", body, &got)
+	if got.Status != "refreshed" {
+		t.Fatalf("unchanged listing refresh status = %q, want refreshed", got.Status)
+	}
+	if st := f.cache.Stats(); st.SyncFills != 1 {
+		t.Errorf("unchanged listing refresh re-rendered: sync fills = %d, want 1 (confirmed, no re-read)", st.SyncFills)
+	}
+	if r, _ := mainGet(t, f, "/sub/"); r.Header.Get("Cached-Status") != "HIT" {
+		t.Errorf("GET /sub/ after unchanged refresh: %q, want HIT", r.Header.Get("Cached-Status"))
+	}
+
+	// Cached, changed directory (a file lands in sub/ — the
+	// directory's mtime bumps): refreshed — evicted and regenerated
+	// through the normal listing pipeline, so the next GET is a HIT
+	// whose listing already shows the new directory state.
+	rewriteFixtureFile(t, f, "sub/added.txt", "added content")
+	resp, body = adminPost(t, f.admin.URL+"/api/refresh?path="+urlQueryEscape("/sub/"))
+	decodeJSON(t, "refresh changed listing", body, &got)
+	if got.Status != "refreshed" {
+		t.Fatalf("changed listing refresh status = %q, want refreshed", got.Status)
+	}
+	if st := f.cache.Stats(); st.SyncFills != 2 {
+		t.Errorf("changed listing refresh sync fills = %d, want 2 (the miss and the regeneration)", st.SyncFills)
+	}
+	r, listing := mainGet(t, f, "/sub/")
+	if r.Header.Get("Cached-Status") != "HIT" {
+		t.Errorf("GET /sub/ after changed refresh: %q, want HIT (already regenerated)", r.Header.Get("Cached-Status"))
+	}
+	if !strings.Contains(listing, "added.txt") {
+		t.Error("regenerated listing does not show the added file")
 	}
 }
 

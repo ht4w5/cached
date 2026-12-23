@@ -176,9 +176,11 @@ const (
 const defaultEntriesLimit = 100
 
 // handleEntries dumps the stored entries: key, size, hits, bytes
-// served, retention segment, and times, ranked by ?sort=bytes|hits|
-// size|recent (default bytes, descending) and truncated to ?limit=N
-// (default 100). The dump is a snapshot for analysis, not a live view.
+// served, retention segment, times, and age in seconds since
+// admission (age_seconds, spec story 30's "age"), ranked by ?sort=
+// bytes|hits|size|recent (default bytes, descending) and truncated to
+// ?limit=N (default 100). The dump is a snapshot for analysis, not a
+// live view.
 func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -222,6 +224,13 @@ func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]entryJSON, 0, len(dumps))
 	for _, d := range dumps {
+		// Integer seconds since admission (spec story 30's "age"),
+		// floored at zero — the admission is always in the past, but a
+		// wall-clock step back must never surface as a negative age.
+		age := time.Since(d.Admitted)
+		if age < 0 {
+			age = 0
+		}
 		entries = append(entries, entryJSON{
 			Key:         d.Key,
 			Size:        d.Size,
@@ -230,6 +239,7 @@ func (a *Admin) handleEntries(w http.ResponseWriter, r *http.Request) {
 			Segment:     string(d.Segment),
 			ModTime:     d.ModTime.UTC().Format(time.RFC3339),
 			LastAccess:  d.LastAccess.UTC().Format(time.RFC3339),
+			AgeSeconds:  int64(age / time.Second),
 		})
 	}
 	writeJSON(w, http.StatusOK, entriesResponseJSON{
@@ -253,7 +263,9 @@ type entriesResponseJSON struct {
 
 // entryJSON is one stored entry in the dump: the identity, size, and
 // hit-path stats of a cached file, the retention segment holding it,
-// and its times as RFC 3339.
+// its times as RFC 3339, and its age as whole seconds since admission
+// (age_seconds, spec story 30's "age" — additive to the original
+// fields, so existing consumers keep decoding).
 type entryJSON struct {
 	Key         string `json:"key"`
 	Size        int64  `json:"size"`
@@ -262,6 +274,7 @@ type entryJSON struct {
 	Segment     string `json:"segment"`
 	ModTime     string `json:"modtime"`
 	LastAccess  string `json:"last_access"`
+	AgeSeconds  int64  `json:"age_seconds"`
 }
 
 // --- /api/refresh, /api/evict, /api/flush ---
@@ -269,7 +282,10 @@ type entryJSON struct {
 // handleRefresh force-revalidates one cached path (GLOSSARY: Refresh):
 // changed -> evict + refill through the normal pipeline; unchanged ->
 // the stored entry is confirmed; not cached -> no-op. ?path=<rel>,
-// with or without the leading slash. Returns immediately either way.
+// with or without the leading slash; a trailing slash addresses the
+// directory's listing (spec story 29's "one path" covers listings —
+// GLOSSARY: an Entry is a cached origin file or listing). Returns
+// immediately either way.
 func (a *Admin) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
@@ -294,10 +310,12 @@ type refreshJSON struct {
 	Status string `json:"status"` // refreshed | refreshing | not_cached
 }
 
-// handleEvict drops the one entry stored under ?path=<rel>. Listings
-// are addressed the same way once the autoindex slice stores them;
-// today the cache's keys are root-relative file paths, and a path that
-// matches nothing simply reports evicted: false.
+// handleEvict drops the one entry stored under ?path=<rel>: a file
+// path addresses the file's key, a path with a trailing slash the
+// listing entry (GLOSSARY: an Entry is a cached origin file or
+// listing — files never end in "/", and the 301 machinery guarantees
+// the slash form for directories). A path that matches nothing
+// simply reports evicted: false.
 func (a *Admin) handleEvict(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
@@ -322,9 +340,17 @@ func (a *Admin) handleFlush(w http.ResponseWriter, r *http.Request) {
 }
 
 // cacheKey maps a ?path= value to the cache's key form: the
-// root-relative origin name, tolerating the leading slash operators
-// naturally paste from a URL path.
-func cacheKey(path string) string { return strings.TrimPrefix(path, "/") }
+// root-relative origin name for a file, tolerating the leading slash
+// operators naturally paste from a URL path; the synthetic listing
+// key (domain.ListingKey) for a path with a trailing slash — the
+// form the 301 machinery guarantees for directories, so a listing is
+// addressable without a second parameter.
+func cacheKey(path string) string {
+	if strings.HasSuffix(path, "/") {
+		return domain.ListingKey(strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/"))
+	}
+	return strings.TrimPrefix(path, "/")
+}
 
 // --- /metrics and /api/stats ---
 

@@ -383,7 +383,7 @@ expect_contains "accounting drift stayed zero" \
 expect_contains "integrity failures stayed zero" \
   "$METRICS" 'cached_integrity_failures_total 0'
 expect_contains "never-bypass rule decisions counted" \
-  "$METRICS" 'cached_rule_decisions_total{decision="never_bypass"}'
+  "$METRICS" 'cached_rule_decisions_total{kind="never_bypass"}'
 
 # Graceful shutdown ends the process cleanly.
 kill "$SRV2_PID" 2>/dev/null

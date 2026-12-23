@@ -92,7 +92,7 @@ func newSweepFixture(t *testing.T, cfgYAML string) *sweepFixture {
 	}
 	files := app.NewFileServer(src, cache, cfg.Cache.MaxEntrySize,
 		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet)
-	t.Cleanup(func() { drainLoaders(files) })
+	t.Cleanup(func() { stopLoaders(files) })
 
 	m := NewMetrics(cache)
 	var logbuf bytes.Buffer // the sweeper's log; startSweeper wraps it

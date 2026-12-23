@@ -125,10 +125,13 @@ func (s *shard) commit(key string, value []byte, st domain.FileStat, need int64)
 	// Admission is a validation: the bytes were just read from a file
 	// whose stat reported exactly this size and mtime, so the freshness
 	// window (ticket 05) starts here — and it is the entry's first
-	// access as far as the admin dump's recency is concerned.
+	// access as far as the admin dump's recency is concerned, and the
+	// one moment the admission timestamp (the dump's age_seconds,
+	// spec story 30) is set.
 	now := time.Now()
 	e.MarkValidated(now)
 	e.MarkAccessed(now)
+	e.MarkAdmitted(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.entries[key]; ok {

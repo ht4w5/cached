@@ -47,6 +47,7 @@ type Entry struct {
 	bytesServed atomic.Int64
 	validatedAt atomic.Int64 // unix nanos of the last origin validation
 	lastAccess  atomic.Int64 // unix nanos of the last HIT response (or admission)
+	admittedAt  atomic.Int64 // unix nanos of the admission — the commit that stored the entry
 }
 
 // RecordHit records one completed HIT response served from this entry:
@@ -89,3 +90,13 @@ func (e *Entry) MarkAccessed(at time.Time) { e.lastAccess.Store(at.UnixNano()) }
 // AccessedAt returns the last access time; the Unix epoch means the
 // entry was never served from (or predates this bookkeeping).
 func (e *Entry) AccessedAt() time.Time { return time.Unix(0, e.lastAccess.Load()) }
+
+// MarkAdmitted records at as the entry's admission — the one commit
+// that stored it. Written once, alongside the other admission-time
+// stats; the age the admin dump reports (age_seconds, spec story 30)
+// counts from here.
+func (e *Entry) MarkAdmitted(at time.Time) { e.admittedAt.Store(at.UnixNano()) }
+
+// AdmittedAt returns the admission time; the Unix epoch means the
+// entry predates this bookkeeping.
+func (e *Entry) AdmittedAt() time.Time { return time.Unix(0, e.admittedAt.Load()) }
