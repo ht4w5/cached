@@ -83,11 +83,20 @@ cache:
                                 # hybrid = 1 + log2(size/64KiB): hot large entries rank
                                 # above their request count (default, pending production
                                 # data); bytes ranks purely by traffic
-  revalidate_ttl: 0s            # freshness window (ticket 05): 0 = every hit revalidates with a
+  revalidate_ttl: 0s            # freshness window: 0 = every hit revalidates with a
                                 # cheap origin stat (size+mtime); positive (e.g. 5s) batches the
                                 # stats for very high QPS at the cost of bounded staleness
-  # Later cache slices add their own keys here (sweeps). Those keys
-  # are accepted but inactive until their slices ship.
+  reconcile_interval: 1m        # the Reconcile sweep: recompute each shard's actual bytes against
+                                # the accounting counters; drift is error-logged and counted.
+                                # 0s disables the sweep
+  integrity_check: false        # opt-in integrity mode: entries carry a CRC32C checksum from
+                                # admission; the integrity sweep verifies stored bytes and
+                                # auto-evicts on mismatch. Off by default: it costs a hash per
+                                # fill and a hash per stored byte on the sweep cadence
+  integrity_interval: 10m       # integrity sweep cadence — deliberately slower than reconcile:
+                                # hashing the whole cache every minute would burn CPU.
+                                # 0s disables the verification sweep (checksums are still
+                                # computed when integrity_check is on)
 
 # Path rules (ADR-0003): evaluated LINEARLY, first match wins —
 # exceptions are expressed by ordering a more specific rule FIRST
@@ -112,7 +121,7 @@ cache:
 #   - match: { path_glob: '/debian/pool/main/*' } # stdlib glob; * does not cross /
 #     fill: sync                 # wait for the read regardless of size
 #   - match: { path_prefix: /debian/, path_type: dir }
-#     revalidate: never          # freeze listing freshness (ticket 08)
+#     revalidate: never          # freeze listing freshness
 #   - match: { path_prefix: /debian/pool/, size_above: 2GiB }
 #     cache: never
 #   - match: { size_below: 64KiB }
@@ -125,6 +134,7 @@ cache:
 # path_regex, path_glob, size_above, size_below, and
 # path_type: file | dir | any (listings are matched as dir).
 
-# Every section of the planned schema is present above. The one planned
-# extension (the sweeps slice) adds its keys inside `cache`, where they
-# are accepted but inactive until the slice ships.
+# Every section of the schema is typed and enforced above: invalid
+# values and rules abort startup with the offending key named.
+# Unknown keys inside `cache` and `admin` are accepted and ignored
+# (forward compatibility); unknown keys anywhere else abort startup.
