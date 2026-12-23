@@ -88,18 +88,18 @@ cache:
                                 # burst absorber all new entries land in
   protected_ratio: 0.80         # main-space split: probation gets the rest; a second
                                 # hit promotes probation -> protected
-  sketch_width_bits: 24         # cache-wide frequency sketch: 4 rows x 2^bits 4-bit
+  sketch_width_bits: 23         # cache-wide frequency sketch: 4 rows x 2^bits 4-bit
                                 # counters, packed two per byte -> ~2^(bits+1) bytes total
-                                # (~32MiB at 24), shared across shards as per-shard width =
+                                # (~16MiB at 23), shared across shards as per-shard width =
                                 # width_bits - ceil(log2(shards)), min 4. Width is collision
                                 # accuracy only; aging is controlled separately below.
   sketch_aging_adds: 1048576    # weighted-addition threshold between sketch halvings (aging),
                                 # per shard. Explicit value decouples aging from sketch width;
                                 # 0 preserves the legacy width-derived cells/2 pace.
-  admission_weight: hybrid      # sketch increment per access: requests | bytes | hybrid.
-                                # hybrid = 1 + log2(size/64KiB): hot large entries rank
-                                # above their request count; bytes ranks purely by traffic.
-                                # Replay-validated default for mirror workloads
+  admission_weight: bytes       # sketch increment per access: requests | bytes | hybrid.
+                                # bytes = size/64KiB (default under greedy byte-density
+                                # admission); hybrid = 1 + log2(size/64KiB); requests = +1.
+                                # All three use the greedy full-eviction-set byte-density test.
   revalidate_ttl: 0s            # freshness window: 0 = every hit revalidates with a
                                 # cheap origin stat (size+mtime); positive (e.g. 5s) batches the
                                 # stats for very high QPS at the cost of bounded staleness

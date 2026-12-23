@@ -63,7 +63,7 @@ func wantDefaults() Config {
 			ProtectedRatio:  memorycache.DefaultProtectedRatio,
 			SketchWidthBits: memorycache.DefaultSketchWidthBits,
 			SketchAgingAdds: memorycache.DefaultSketchAgingAdds,
-			AdmissionWeight: domain.WeightHybrid,
+			AdmissionWeight: domain.WeightBytes,
 			RevalidateTTL:   0, // 0s: every hit revalidates against the origin
 
 			ReconcileInterval: time.Minute,
@@ -724,14 +724,14 @@ func TestLoadCacheRetentionDefaults(t *testing.T) {
 	if cfg.Cache.ProtectedRatio != 0.80 {
 		t.Errorf("cache protected ratio = %g, want the 0.80 default", cfg.Cache.ProtectedRatio)
 	}
-	if cfg.Cache.SketchWidthBits != 24 {
-		t.Errorf("cache sketch width bits = %d, want the 24 default", cfg.Cache.SketchWidthBits)
+	if cfg.Cache.SketchWidthBits != 23 {
+		t.Errorf("cache sketch width bits = %d, want the 23 default", cfg.Cache.SketchWidthBits)
 	}
 	if cfg.Cache.SketchAgingAdds != 1048576 {
 		t.Errorf("cache sketch aging adds = %d, want the 1048576 default", cfg.Cache.SketchAgingAdds)
 	}
-	if cfg.Cache.AdmissionWeight != domain.WeightHybrid {
-		t.Errorf("cache admission weight = %q, want the %q default", cfg.Cache.AdmissionWeight, domain.WeightHybrid)
+	if cfg.Cache.AdmissionWeight != domain.WeightBytes {
+		t.Errorf("cache admission weight = %q, want the %q default", cfg.Cache.AdmissionWeight, domain.WeightBytes)
 	}
 }
 

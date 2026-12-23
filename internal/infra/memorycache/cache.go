@@ -34,9 +34,9 @@ type Options struct {
 	// WindowRatio is the window's share of each shard's quota
 	// (default 0.01); ProtectedRatio is the protected share of the
 	// main space (default 0.80); AdmissionWeight selects the sketch
-	// increment per access (default hybrid). SketchWidthBits sizes the
-	// cache-wide frequency sketch (default 24: 4 rows × 2^24 4-bit
-	// counters, ~32MiB total). Each shard gets widthBits -
+	// increment per access (default bytes). SketchWidthBits sizes the
+	// cache-wide frequency sketch (default 23: 4 rows × 2^23 4-bit
+	// counters, ~16MiB total). Each shard gets widthBits -
 	// ceil(log2(shards)) (minimum 4). SketchAgingAdds sets the weighted
 	// additions between sketch halvings explicitly (default 1<<20);
 	// zero preserves the legacy width-derived cells/2 pace.

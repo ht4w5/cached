@@ -1299,17 +1299,12 @@ func TestFailedFillStillServesOriginBytes(t *testing.T) {
 	}
 }
 
-func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
+func TestTinyCapGreedyPolicyKeepsServingCorrectFiles(t *testing.T) {
 	// A cap smaller than the fixture tree: every response must still
-	// carry the right bytes, the cap is never exceeded, and pressure
-	// still turns over the cache (a re-request of the first file is a
-	// MISS again, not a stale HIT).
-	//
-	// Since retention ranks by frequency (ADR-0001), the turnover
-	// needs candidates that outrank the victims: the first-time
-	// /sub/nested.txt streams BYPASS until its second request beats
-	// the one-hit file.bin and file.txt, and the warm re-request of
-	// file.txt then beats the freshly stored nested entry.
+	// carry the right bytes and the cap is never exceeded. Under greedy
+	// byte-density admission the large, proven file.txt stays cached
+	// while a tiny cold nested file cannot beat its estimated byte value
+	// per cache byte, so the candidate streams BYPASS.
 	//
 	// Deterministic sizing (single shard, sequential requests):
 	// file.txt accounts for 8+1000+256 = 1264, file.bin for 8+15+256 =
@@ -1325,11 +1320,11 @@ func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
 		path, wantBody, wantStatus string
 	}{
 		{"/file.txt", fileContent(), "MISS"}, // filled
-		{"/file.txt", fileContent(), "HIT"},  // second access: promoted, rank 2
+		{"/file.txt", fileContent(), "HIT"},  // second access: promoted
 		{"/file.bin", "\x00binary\x1fcontent", "MISS"},
-		{"/sub/nested.txt", "nested content", "BYPASS"}, // one hit loses the admission test
-		{"/sub/nested.txt", "nested content", "MISS"},   // rank 2 beats file.bin and file.txt
-		{"/file.txt", fileContent(), "MISS"},            // was evicted: refilled, not a stale HIT
+		{"/sub/nested.txt", "nested content", "BYPASS"}, // tiny cold file loses density test
+		{"/sub/nested.txt", "nested content", "BYPASS"}, // still loses to file.txt's byte value
+		{"/file.txt", fileContent(), "HIT"},             // large proven entry stayed cached
 	}
 	for _, g := range gets {
 		resp, err := srv.Client().Get(srv.URL + g.path)
@@ -1353,8 +1348,8 @@ func TestTinyCapEvictionKeepsServingCorrectFiles(t *testing.T) {
 	if st.AccountedBytes > 1543 {
 		t.Errorf("accounted bytes = %d exceeds the cap 1543", st.AccountedBytes)
 	}
-	if st.Evictions < 3 {
-		t.Errorf("evictions = %d, want at least three entries evicted under pressure", st.Evictions)
+	if st.Entries != 2 {
+		t.Errorf("entries = %d, want the 2 fitting entries", st.Entries)
 	}
 }
 

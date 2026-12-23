@@ -80,17 +80,20 @@ production changes on it.
     make replay REPLAY_DIR=.dev/replay-24h-w2 \
         REPLAY_CONFIGS="40,8,hybrid,4.5,23 ..."       # a tuned sweep
     go test ./scripts/replay/ -run Parity -v          # sim-vs-policy parity
-    go run ./scripts/replay -dir .dev/replay-24h "64,8,hybrid,6.25,24,0.01,0.80,4,0,0,off,1048576"
+    go run ./scripts/replay -dir .dev/replay-24h "64,8,bytes,6.25,23,0.01,0.80,4,0,0,off,1048576,greedydensity"
 
-Config specs: `capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
-protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB[,sizeAdmit
-[,sketchAgingAdds]]]]`, with `weight` one of `requests|bytes|hybrid`
-and `maxEntryGiB >= 1e6` meaning unlimited. `sizeAdmit` is the sim-only
-prototype selector (see below); pass `off` to reach the 12th field,
-`sketchAgingAdds` (0 = legacy width-derived `cells/2` aging). Every
-RESULT row reports request hit, byte hit, RAM-served bytes,
-fill/evict/reject counters, and final per-shard usage/skew; `HOURLY=1`
-adds hour buckets and `DUMP[=HITS]` the top hit-byte paths.
+Config specs: `capGiB,shards,weight,maxEntryGiB,sketchBits` followed by
+optional positional fields in order: `windowRatio`, `protectedRatio`,
+`syncFillMiB`, `largeShards`, `largeQuotaGiB`, `sizeAdmit`,
+`sketchAgingAdds`, `greedyMode`. `weight` is `requests|bytes|hybrid` plus
+the sim-only normalization modes below; `maxEntryGiB >= 1e6` means
+unlimited. `sizeAdmit` selects the sim-only size-aware prototypes (pass
+`off` to reach later fields); `sketchAgingAdds` 0 = legacy width-derived
+`cells/2` aging; `greedyMode` is `off|greedyval|greedydensity` with
+production default `greedydensity` (`off` replays the legacy single-victim
+compare). Every RESULT row reports request hit, byte hit, RAM-served
+bytes, fill/evict/reject counters, and final per-shard usage/skew;
+`HOURLY=1` adds hour buckets and `DUMP[=HITS]` the top hit-byte paths.
 
 ## Size-aware admission prototypes (methodology)
 
@@ -128,11 +131,28 @@ plus a cap sweep at the candidate profile to expose non-monotonic
 capacity response; a mode that trades one hit rate for the other is not
 a candidate without an explicit SLA naming the sacrificed metric.
 
+## Greedy byte-density admission (production policy)
+
+Production admission (`internal/infra/memorycache/wtinylfu.go`) compares a
+candidate against the **full eviction set** a fill would displace, not just
+the first segment-tail victim. For each victim the simulator sums
+`estimate(key) × origin_size` and its accounted bytes; a pressured fill is
+admitted when the candidate's estimated byte value per accounted cache byte
+exceeds the eviction set's weighted average. The replay mirrors this exactly
+and the parity test pins it.
+
+- `greedydensity` (default, production): density comparison above.
+- `off` (sim-only negative control): legacy single-victim estimate compare.
+- `greedyval` (sim-only prototype): total estimated byte value comparison
+  (`candidate value > sum of victim values`), which collapsed admissions on
+  the 24h data and is kept only for future exploration.
+
 ## Admission-weight normalization prototypes (methodology)
 
 The sim also carries sim-only admission-weight normalization modes
-(plans/cache-tuning-followups.md item 3); production only supports
-`requests|bytes|hybrid`, and the parity test pins `hybrid`:
+(plans/cache-tuning-followups.md item 3); production supports
+`requests|bytes|hybrid` and the parity test pins the production greedy
+density policy:
 
 - `hybridcapK` — `hybrid` (`1 + floor(log2(size/64KiB))`) capped at K
   (K 1..15), so large objects stop gaining extra weight past the cap.
@@ -145,14 +165,16 @@ The sim also carries sim-only admission-weight normalization modes
   bypass admission as in production.
 
 Sweep each mode against `requests`/`bytes`/`hybrid` on both replay
-windows and a cap sweep. No normalization mode beat `hybrid` on both
-request and byte hit across both windows, so none was promoted; the
-modes stay sim-only for future workload regimes or an explicit SLA.
-Production defaults and ADR-0001 are unchanged.
+windows and a cap sweep. No normalization mode beat the greedy density
+baseline across both windows, so none was promoted; the modes stay
+sim-only for future workload regimes or an explicit SLA. Production
+changed separately: greedy byte-density admission with `bytes` became the
+default after winning both windows and both hit metrics.
 
 ## Model fidelity
 
 The simulator mirrors the production policy exactly — including the
+greedy byte-density admission over the full eviction set and the
 frequency sketch's packed 4-bit counters: `sketch.go` packs two
 counters per byte and masks the target nibble before adding, so an
 even-cell increment ignores its odd neighbor. The parity test pins

@@ -262,6 +262,38 @@ func sizeAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
 	return true
 }
 
+// greedyAdmitOK decides a pressured admission by comparing estimated
+// byte value over the full eviction set a fill would cause.
+// greedydensity (production default) compares estimated bytes served
+// per accounted cache byte against the eviction set's average; greedyval
+// is a sim-only total-value prototype. off never calls this, preserving
+// the legacy single-victim compare for comparison runs.
+func greedyAdmitOK(cfg simConfig, s *shard, fi *fileInfo, files []fileInfo) bool {
+	candVal := float64(s.sk.estimate(fi.h64)) * float64(fi.size)
+	var victimVal, victimBytes float64
+	saw := false
+	s.peekVictims(fi.accounted, func(v *node, _ uint8) bool {
+		saw = true
+		vf := &files[v.id]
+		victimVal += float64(s.sk.estimate(vf.h64)) * float64(vf.size)
+		victimBytes += float64(v.accounted)
+		return true
+	})
+	if !saw {
+		return true // nothing stored to evict; reserve will cap-refuse
+	}
+	switch cfg.greedyMode {
+	case "greedyval":
+		return candVal > victimVal
+	case "greedydensity":
+		if victimBytes <= 0 || fi.accounted <= 0 {
+			return true
+		}
+		return candVal/float64(fi.accounted) > victimVal/victimBytes
+	}
+	return true
+}
+
 type simConfig struct {
 	capGiB          float64
 	shards          int
@@ -290,6 +322,11 @@ type simConfig struct {
 	sizeFrac   float64 // th/prot: candidates above this fraction of the shard quota
 	sizeThresh uint8   // th: minimum sketch estimate for such candidates
 	sizeSpec   string  // original spec text, for the result label
+
+	// Greedy byte-density admission prototypes (greedydensity is now the
+	// production policy; off replays the legacy single-victim compare;
+	// greedyval stays sim-only).
+	greedyMode string // "" (production greedydensity) | off | greedyval | greedydensity
 }
 
 type result struct {
@@ -490,6 +527,9 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 	if err != nil {
 		panic(err)
 	}
+	if cfg.greedyMode == "" {
+		cfg.greedyMode = "greedydensity"
+	}
 	nodes := make([]node, nFiles)
 	smallN := cfg.shards
 	largeN := cfg.largeShards
@@ -540,6 +580,9 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 	}
 	if cfg.sizeMode != "" && cfg.sizeMode != "off" {
 		cfgName += fmt.Sprintf(" sizeAdmit=%s", cfg.sizeSpec)
+	}
+	if cfg.greedyMode != "" {
+		cfgName += fmt.Sprintf(" greedy=%s", cfg.greedyMode)
 	}
 	res := result{cfgName: cfgName}
 
@@ -602,12 +645,16 @@ func run(cfg simConfig, files []fileInfo, ids []int32, bodies []uint64, hours []
 		s.sk.add(fi.h64, accessWeight(cfg, fi.accounted))
 		admitted := true
 		if !pinned && s.held()+fi.accounted > s.quota {
-			victim := s.victim()
-			if victim != nil {
-				admitted = s.sk.estimate(fi.h64) > s.sk.estimate(files[victim.id].h64)
-				if admitted && cfg.sizeMode != "" && cfg.sizeMode != "off" {
-					admitted = sizeAdmitOK(cfg, s, fi, files)
+			if cfg.greedyMode != "" && cfg.greedyMode != "off" {
+				admitted = greedyAdmitOK(cfg, s, fi, files)
+			} else {
+				victim := s.victim()
+				if victim != nil {
+					admitted = s.sk.estimate(fi.h64) > s.sk.estimate(files[victim.id].h64)
 				}
+			}
+			if admitted && cfg.sizeMode != "" && cfg.sizeMode != "off" {
+				admitted = sizeAdmitOK(cfg, s, fi, files)
 			}
 		}
 		// Sim-only small-object admission budget: reserve a share of

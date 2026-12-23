@@ -20,7 +20,7 @@
 //
 //	capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
 //	protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB
-//	[,sizeAdmit[,sketchAgingAdds]]]]
+//	[,sizeAdmit[,sketchAgingAdds[,greedyMode]]]]]
 //
 // with weight one of requests|bytes|hybrid plus the sim-only
 // normalization prototypes hybridcapK|invlog|smallbudgetF[:KiB],
@@ -61,7 +61,7 @@ func parseConfig(spec string) (simConfig, error) {
 	if len(parts) < 5 {
 		return simConfig{}, fmt.Errorf("config %q needs capGiB,shards,weight,maxEntryGiB,sketchBits", spec)
 	}
-	c := simConfig{windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4}
+	c := simConfig{windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4, sketchAgingAdds: memorycache.DefaultSketchAgingAdds}
 	var err error
 	if c.capGiB, err = strconv.ParseFloat(parts[0], 64); err != nil {
 		return c, err
@@ -109,6 +109,14 @@ func parseConfig(spec string) (simConfig, error) {
 	if len(parts) > 11 {
 		if c.sketchAgingAdds, err = strconv.ParseUint(parts[11], 10, 64); err != nil {
 			return c, err
+		}
+	}
+	if len(parts) > 12 {
+		switch parts[12] {
+		case "", "off", "greedyval", "greedydensity":
+			c.greedyMode = parts[12]
+		default:
+			return c, fmt.Errorf("greedy mode %q must be off|greedyval|greedydensity", parts[12])
 		}
 	}
 	return prepareWeight(c)
@@ -178,8 +186,8 @@ func main() {
 	}
 	if len(configs) == 0 {
 		configs = append(configs, simConfig{
-			capGiB: 64, shards: 8, weight: "hybrid", maxEntryGiB: 6.25,
-			sketchBits: 24, sketchAgingAdds: memorycache.DefaultSketchAgingAdds,
+			capGiB: 64, shards: 8, weight: "bytes", maxEntryGiB: 6.25,
+			sketchBits: 23, sketchAgingAdds: memorycache.DefaultSketchAgingAdds,
 			windowRatio: 0.01, protRatio: 0.80, syncFillMiB: 4,
 		})
 	}

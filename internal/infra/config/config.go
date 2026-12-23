@@ -230,7 +230,8 @@ type Cache struct {
 	// width-derived cells/2 pace.
 	SketchAgingAdds uint64
 
-	// AdmissionWeight selects the sketch increment per access.
+	// AdmissionWeight selects the sketch increment per access
+	// (default bytes; requests and hybrid remain fallbacks).
 	AdmissionWeight domain.AdmissionWeight
 
 	// RevalidateTTL is the freshness window in which one entry's last
@@ -551,7 +552,7 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		ProtectedRatio:  memorycache.DefaultProtectedRatio,
 		SketchWidthBits: memorycache.DefaultSketchWidthBits,
 		SketchAgingAdds: memorycache.DefaultSketchAgingAdds,
-		AdmissionWeight: domain.WeightHybrid,
+		AdmissionWeight: domain.WeightBytes,
 		RevalidateTTL:   DefaultCacheRevalidateTTL,
 
 		ReconcileInterval: DefaultCacheReconcileInterval,

@@ -72,29 +72,25 @@ tracked repository. This file holds only the general plan and follow-up work.
   - Done. Explicit count-based `cache.sketch_aging_adds` (weighted additions per shard between
     halvings; `0` preserves legacy `cells/2`), threaded config → `Options` → policy/sketch and the
     replay simulator, pinned by the parity test with explicit aging. Sweeps at 64G chose
-    `sketch_aging_adds: 1048576` and `sketch_width_bits: 24` (collision knee on both windows);
-    documented in ADR-0001, README, config example, and tests.
+    `sketch_aging_adds: 1048576`; the width knee moved to `sketch_width_bits: 23` under the final
+    greedy admission policy; documented in ADR-0001, README, config example, and tests.
 
 - [x] **Evaluate admission-weight normalization for small-file reuse.**
-  - Done (negative result: no ADR-0001/default change; production stays `hybrid`). Added sim-only
-    `hybridcapK`, `invlog`, and `smallbudgetF[:KiB]` prototypes; swept against
+  - Done. Added sim-only `hybridcapK`, `invlog`, and `smallbudgetF[:KiB]` prototypes; swept against
     `requests`/`bytes`/`hybrid` on both 24h windows plus cap sweeps
-    (`results-weights-*.tsv`, local). No mode won on request and byte hit across both windows;
-    prototypes stay in `scripts/replay` for future regime shifts/SLA changes.
+    (`results-weights-*.tsv`, local). None beat the later greedy byte-density baseline; production
+    weight became `bytes` (with `requests`/`hybrid` kept as fallbacks) under that policy.
 
 - [x] **Choose and validate the production tuning profile locally before rollout.**
-  - Done locally: profile `64G / 8 shards / 6.25GiB max_entry / hybrid /
-    sketch_width_bits 24 / sketch_aging_adds 1048576 / window 0.01 / protected 0.80`
+  - Done locally: profile `64G / 8 shards / 6.25GiB max_entry / bytes / greedy byte-density
+    admission / sketch_width_bits 23 / sketch_aging_adds 1048576 / window 0.01 / protected 0.80`
     (config validated; memory scheme `64GiB < GOMEMLIMIT 66GiB < container 72g`).
-    Both 24h windows replayed with the fixed sketch and both new defaults; cap sweep
-    and pins recorded in local `.dev/replay-24h*` result files. The 48G dip persists on
-    window 1; window 2 is a low-request regime where `max_entry_size: 1GiB` and the
-    smaller cap win request hit, so the shadow/canary gate is required and
-    rollback/revisit triggers are documented in `.dev/replay-24h/findings.md`.
-  - Verified exact-path pins (only versioned immutable ISOs; shards 2/4/5/6 at
-    6.161/4.053/4.436/6.199GiB each under 8GiB quota; rejected co-locations noted)
-    and replay `-pin` runs; no mutable metadata pinned. Live shadow/canary deploy
-    remains an operator-host step (documented metric comparison + rollback gates).
+    Both 24h windows replayed; cap sweep recorded locally. The 48G dip persists under legacy
+    admission; window 2 is a low-request regime so the shadow/canary gate remains required.
+  - No exact-path ISO pins in production: hot ISO names rotate over time, and the greedy
+    byte-density admission policy delivers the byte-hit gain without manual pinning. Local
+    production config `.dev/production-64g.yaml` has no `rules:` pins. Live shadow/canary deploy
+    remains an operator-host step (metric comparison + rollback triggers documented locally).
 
 - [x] **Variable shard sizes (only if oversized-object caching becomes a requirement).**
   - Closed as not required. The 24h replay showed uniform per-shard quotas outperform both

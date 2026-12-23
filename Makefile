@@ -18,12 +18,12 @@ LDFLAGS := -X '$(IDENT).version=$(VERSION)' -X '$(IDENT).commit=$(COMMIT)' \
 # Offline retention replay (docs/replay.md): the tracked simulator over
 # operator-local 24h datasets (gitignored, never committed). CONFIGS are
 # comma specs: capGiB,shards,weight,maxEntryGiB,sketchBits[,windowRatio,
-# protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB]]. The defaults
-# below are the generic sensitivity matrix at documented production
-# scale; keep site-tuned profiles in local notes and pass them via
-# REPLAY_CONFIGS="...".
+# protectedRatio,syncFillMiB[,largeShards,largeQuotaGiB[,sizeAdmit
+# [,sketchAgingAdds[,greedyMode]]]]]. The defaults below are the generic
+# sensitivity matrix at documented production scale; keep site-tuned
+# profiles in local notes and pass them via REPLAY_CONFIGS="...".
 REPLAY_DIR ?= .dev/replay-24h
-REPLAY_CONFIGS ?= "40,32,hybrid,1,22" "40,8,hybrid,1,22" "40,8,hybrid,1,23" "40,8,requests,1,22" "40,8,bytes,1,22"
+REPLAY_CONFIGS ?= "64,8,bytes,6.25,23" "64,8,hybrid,6.25,23" "64,8,requests,6.25,23" "64,8,bytes,1,23"
 
 replay:
 	go run ./scripts/replay -dir $(REPLAY_DIR) $(REPLAY_CONFIGS)

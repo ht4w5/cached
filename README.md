@@ -204,15 +204,18 @@ Several cache knobs interact and should be tuned together:
   Fewer shards raise the largest cacheable object and that worst-case strand; more
   shards lower the skew bound but also lower the per-shard object limit. The
   per-shard accounted/reserved gauges in `/metrics` expose skew.
-- **Sketch width and aging are separate knobs.** `cache.sketch_width_bits` sizes
+- **Sketch width, aging, and greedy admission.** `cache.sketch_width_bits` sizes
   the cache-wide 4-bit frequency sketch (4 rows × `2^bits` counters, packed two
-  per byte → `~2^(bits+1)` bytes total: ~32MiB at the default 24). Each shard
+  per byte → `~2^(bits+1)` bytes total: ~16MiB at the default 23). Each shard
   gets `sketch_width_bits - ceil(log2(shards))` bits, minimum 4; width is the
   collision-accuracy knob. `cache.sketch_aging_adds` (default 1048576) is the
   per-shard weighted-addition threshold between halvings, decoupling aging from
-  width. Both defaults come from the 64 GiB replay sweep (`bits=24` was the
-  knee); 0 for `sketch_aging_adds` preserves the legacy width-derived `cells/2`
-  pace. Tune with a replay, not memory footprint alone.
+  width. Admission is greedy byte-density across the full eviction set a fill
+  would displace (estimated bytes = sketch estimate × origin size), with
+  `admission_weight: bytes` as the default and `requests`/`hybrid` as fallbacks.
+  These defaults come from the two-window 64 GiB replay sweeps; 0 for
+  `sketch_aging_adds` preserves the legacy width-derived `cells/2` pace. Tune with
+  a replay, not memory footprint alone.
 
 ## Admin API
 

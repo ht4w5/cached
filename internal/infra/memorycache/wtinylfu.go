@@ -21,10 +21,10 @@ const (
 	// DefaultSketchWidthBits sizes the cache-wide sketch: 4 rows ×
 	// 2^bits 4-bit counters packed two per byte, so the total footprint
 	// is ~2^(bits+1) bytes regardless of the shard count (each shard's
-	// sketch is given width_bits - ceil(log2(shards))): ~32MiB at 24.
+	// sketch is given width_bits - ceil(log2(shards))): ~16MiB at 23.
 	// Width is collision accuracy only: the halving pace is the
 	// separate SketchAgingAdds knob, so widening does not slow aging.
-	DefaultSketchWidthBits = 24
+	DefaultSketchWidthBits = 23
 	// DefaultSketchAgingAdds is the explicit per-shard weighted-addition
 	// threshold between halvings (1 << 20 = 1,048,576). Chosen by the
 	// 64 GiB replay sweep: decoupled from sketch width so width is a
@@ -89,7 +89,7 @@ func resolveRetention(o Options) (retentionOptions, error) {
 	}
 	switch ro.weight {
 	case "":
-		ro.weight = domain.WeightHybrid
+		ro.weight = domain.WeightBytes
 	case domain.WeightRequests, domain.WeightBytes, domain.WeightHybrid:
 	default:
 		return ro, fmt.Errorf("cache admission_weight must be requests, bytes, or hybrid (got %q)", o.AdmissionWeight)
@@ -164,23 +164,67 @@ func newWTinyLFU(quota int64, ro retentionOptions) *wtinylfu {
 // Admit records the access — rejected candidates still count, so their
 // next request ranks higher — then decides. Storing is free while the
 // shard can hold the candidate without evicting anyone: the window
-// absorbs it. Otherwise the candidate may displace only the next
-// eviction victim, and only by beating that victim's estimate. One
-// comparison per admission, as in W-TinyLFU: when a fill needs several
-// victims, the first (the eviction order's tail) is the representative
-// guard. Reservations in flight are invisible here; the shard's
-// reserve-before-read accounting stays the authority and refuses what
-// this test let through.
+// absorbs it. Otherwise the greedy byte-density test compares the
+// candidate's estimated byte value per accounted cache byte against
+// the average of the full eviction set it would displace (estimated
+// bytes = sketch estimate × origin size); each fill is judged against
+// everything it evicts, not just the first victim. Reservations in
+// flight are invisible here; the shard's reserve-before-read accounting
+// stays the authority and refuses what this test let through.
 func (p *wtinylfu) Admit(key string, accounted int64) bool {
 	p.sketch.add(key, p.accessWeight(accounted))
 	if p.held()+accounted <= p.quota {
 		return true
 	}
-	victim := p.Victim()
-	if victim == nil {
-		return true // nothing stored: nothing to protect
+	return p.greedyDensityAdmit(key, accounted)
+}
+
+// greedyDensityAdmit walks the eviction order exactly as reserve would
+// until the candidate fits, summing the estimated byte value and
+// accounted bytes of every victim, and admits when the candidate's
+// value density beats the eviction set's weighted average.
+func (p *wtinylfu) greedyDensityAdmit(key string, accounted int64) bool {
+	candSize := accounted - int64(len(key)) - domain.EntryOverhead
+	if candSize < 0 {
+		candSize = 0
 	}
-	return p.sketch.estimate(key) > p.sketch.estimate(victim.Key)
+	candVal := float64(p.sketch.estimate(key)) * float64(candSize)
+
+	var victimVal, victimBytes float64
+	evicted := int64(0)
+	saw := false
+	done := false
+	visit := func(l *list.List) {
+		for el := l.Back(); el != nil && !done; el = el.Prev() {
+			if p.held()-evicted+accounted <= p.quota {
+				done = true
+				return
+			}
+			e := el.Value.(*domain.Entry)
+			n := p.nodes[e]
+			if n == nil {
+				continue
+			}
+			saw = true
+			evicted += n.accounted
+			victimVal += float64(p.sketch.estimate(e.Key)) * float64(e.Size)
+			victimBytes += float64(n.accounted)
+		}
+	}
+	visit(p.window)
+	if !done {
+		visit(p.probation)
+	}
+	if !done {
+		visit(p.protected)
+	}
+	if !saw {
+		return true // nothing stored to evict; reserve will cap-refuse
+	}
+	if victimBytes <= 0 || accounted <= 0 {
+		return true
+	}
+	return candVal/float64(accounted) > victimVal/victimBytes
 }
 
 // Insert adds a newly stored entry to the window — every new entry

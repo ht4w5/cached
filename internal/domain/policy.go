@@ -12,19 +12,19 @@ const (
 	// WeightRequests counts accesses: +1 each, the classic W-TinyLFU.
 	WeightRequests AdmissionWeight = "requests"
 	// WeightBytes counts traffic: +1 per 64KiB of entry size, at
-	// least 1 per access.
+	// least 1 per access. The default under the greedy byte-density
+	// admission policy (replay-validated on two 24h windows).
 	WeightBytes AdmissionWeight = "bytes"
 	// WeightHybrid mixes both: 1 + log2(size/64KiB), at least 1 per
-	// access. The default; to be validated against a production
-	// dataset when one arrives.
+	// access. A fallback weighting for request-heavy or mixed regimes.
 	WeightHybrid AdmissionWeight = "hybrid"
 )
 
 // AdmissionPolicy decides which candidates may enter the cache: it is
 // called before any byte is reserved, so a rejected candidate never
 // costs accounting work. The W-TinyLFU retention policy (ticket 04)
-// implements it with a frequency admission test against the current
-// eviction victim.
+// implements it with a greedy byte-density frequency test against the
+// full eviction set the fill would displace.
 type AdmissionPolicy interface {
 	// Admit reports whether a candidate (key, accounted bytes) may be
 	// stored. It is called exactly once per fill attempt, under the
