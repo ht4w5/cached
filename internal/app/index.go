@@ -421,51 +421,59 @@ func writeJSONString(b *bytes.Buffer, s string) {
 	}
 }
 
-// renderHTMLListing is the human listing (autoindex.mode: html): a
-// clean page in the service's own minimal styling — no nginx
-// byte-compatibility is attempted or wanted; only human consumers are
-// expected. Rows link RELATIVE to the listing (nginx's behavior, and
-// correct behind any proxy prefix): directory rows to the slash form,
-// file rows to the file itself.
+// renderHTMLListing is the human listing (autoindex.mode: html):
+// bare nginx-style autoindex markup, no CSS — an <hr><pre> page with
+// a ../ parent link always first and fixed name, date, and size
+// columns. Byte compatibility is not wanted, only the same layout:
+// names over 50 characters truncate to 47 plus "..>", the date is
+// UTC in nginx's 02-Jan-2006 15:04 form, and the 19-character size
+// field holds exact bytes or "-" for directories. Rows link RELATIVE
+// to the listing (nginx's behavior, and correct behind any proxy
+// prefix): directory rows to the slash form, file rows to the file.
 func renderHTMLListing(name string, entries []listingEntry) []byte {
 	dirPath := "/" + strings.TrimPrefix(name, "/")
 	if dirPath != "/" {
 		dirPath += "/" // listings are the slash form
 	}
+	escapedDir := html.EscapeString(dirPath)
 	var b bytes.Buffer
-	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-	b.WriteString("<title>Index of ")
-	b.WriteString(html.EscapeString(dirPath))
-	b.WriteString("</title>\n<style>\n")
-	b.WriteString("body{font:15px/1.5 system-ui,sans-serif;color:#1f2933;max-width:46rem;margin:2rem auto;padding:0 1rem}\n")
-	b.WriteString("h1{font-size:1.2rem;margin:0 0 1rem}\n")
-	b.WriteString("table{border-collapse:collapse;width:100%}\n")
-	b.WriteString("td{padding:.2rem .6rem .2rem 0;white-space:nowrap}\n")
-	b.WriteString("td.size{text-align:right}\n")
-	b.WriteString("a{text-decoration:none}a:hover{text-decoration:underline}\n")
-	b.WriteString("</style>\n</head>\n<body>\n<h1>Index of ")
-	b.WriteString(html.EscapeString(dirPath))
-	b.WriteString("</h1>\n<table>\n")
+	b.WriteString("<html>\r\n<head><title>Index of ")
+	b.WriteString(escapedDir)
+	b.WriteString("</title></head>\r\n<body>\r\n<h1>Index of ")
+	b.WriteString(escapedDir)
+	b.WriteString("</h1><hr><pre><a href=\"../\">../</a>\r\n")
 	for _, e := range entries {
 		suffix := ""
 		if e.isDir {
 			suffix = "/"
 		}
 		href := (&url.URL{Path: e.name + suffix}).String()
-		size := "-"
-		if !e.isDir && !e.other {
-			size = strconv.FormatInt(e.size, 10)
+		display := e.name + suffix
+		width := len([]rune(display))
+		truncated := false
+		if width > 50 {
+			display = string([]rune(display)[:47]) + "..>"
+			width = 50
+			truncated = true
 		}
-		b.WriteString("<tr><td><a href=\"")
+		b.WriteString("<a href=\"")
 		b.WriteString(html.EscapeString(href))
 		b.WriteString("\">")
-		b.WriteString(html.EscapeString(e.name + suffix))
-		b.WriteString("</a></td><td class=\"size\">")
-		b.WriteString(size)
-		b.WriteString("</td><td>")
+		b.WriteString(html.EscapeString(display))
+		b.WriteString("</a>")
+		if !truncated && width < 50 {
+			b.WriteString(strings.Repeat(" ", 50-width))
+		}
+		b.WriteByte(' ')
 		b.WriteString(e.modTime.UTC().Format("02-Jan-2006 15:04"))
-		b.WriteString("</td></tr>\n")
+		b.WriteByte(' ')
+		if !e.isDir && !e.other {
+			fmt.Fprintf(&b, "%19d", e.size)
+		} else {
+			fmt.Fprintf(&b, "%19s", "-")
+		}
+		b.WriteString("\r\n")
 	}
-	b.WriteString("</table>\n</body>\n</html>\n")
+	b.WriteString("</pre><hr></body>\r\n</html>\r\n")
 	return b.Bytes()
 }

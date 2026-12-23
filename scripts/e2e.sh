@@ -290,14 +290,20 @@ expect_eq "If-Modified-Since with the served mtime is 304" \
 # --- autoindex html: shape and names ---
 ROOTLIST=$(body_of "$URL2/")
 expect_contains "html root listing has the h1" "$ROOTLIST" "<h1>Index of /</h1>"
+expect_contains "html root listing opens with ../" "$ROOTLIST" '<a href="../">../</a>'
 expect_contains "html root listing links Zebra.txt" "$ROOTLIST" '>Zebra.txt</a>'
 expect_contains "html root listing links dists/" "$ROOTLIST" '>dists/</a>'
 expect_contains "html root listing links e2e/" "$ROOTLIST" '>e2e/</a>'
+case "$ROOTLIST" in
+*'<style'*) bad "html root listing carries CSS" ;;
+*) ok "html root listing has no CSS" ;;
+esac
 case "$ROOTLIST" in
 *mirror-secret*) bad "html root listing leaks the dotfile" ;;
 *) ok "html root listing hides the dotfile" ;;
 esac
 E2ELIST=$(body_of "$URL2/e2e/")
+expect_contains "/e2e/ listing opens with ../" "$E2ELIST" '<a href="../">../</a>'
 expect_contains "/e2e/ listing links pinned/" "$E2ELIST" '>pinned/</a>'
 expect_contains "/e2e/ listing links range.bin" "$E2ELIST" '>range.bin</a>'
 

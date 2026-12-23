@@ -234,10 +234,10 @@ func TestAutoindexJSONMatchesNginxGolden(t *testing.T) {
 }
 
 func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
-	// html mode is the human page: names present, directories linked
-	// with their trailing slash, the dotfile hidden, and the
-	// text/html content type — asserted loosely, since no byte
-	// compatibility with nginx is wanted here.
+	// html mode is the bare nginx-style page: no CSS, an <hr><pre>
+	// listing with the ../ parent link always first, relative links
+	// with trailing slashes for directories, fixed columns, and the
+	// dotfile hidden.
 	srv, src, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexHTML})
 
 	resp, body := get(t, srv, "/")
@@ -245,13 +245,37 @@ func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
 		t.Fatalf("GET /: status = %d, want 200", resp.StatusCode)
 	}
 	page := string(body)
-	if !strings.Contains(page, "<h1>Index of /</h1>") {
-		t.Errorf("html listing does not title the root as /:\n%s", page)
+	if !strings.Contains(page, "<html>\r\n<head><title>Index of /</title></head>\r\n") {
+		t.Errorf("html listing is not the bare nginx-style head:\n%s", page)
+	}
+	if !strings.Contains(page, "<h1>Index of /</h1><hr><pre><a href=\"../\">../</a>\r\n") {
+		t.Errorf("html listing does not open with the ../ link:\n%s", page)
+	}
+	if strings.Contains(page, "<style") {
+		t.Errorf("html listing still carries CSS:\n%s", page)
 	}
 	for _, name := range []string{"dists/", "empty/", "pool/", "Zebra.txt", "apple.txt"} {
-		if !strings.Contains(page, ">"+name+"<") {
+		if !strings.Contains(page, ">"+name+"</a>") {
 			t.Errorf("html listing missing the row %q:\n%s", name, page)
 		}
+	}
+	// Directories precede files; within each block names sort byte-wise.
+	order := []string{">dists/</a>", ">empty/</a>", ">pool/</a>", ">Zebra.txt</a>", ">apple.txt</a>"}
+	last := -1
+	for _, item := range order {
+		i := strings.Index(page, item)
+		if i <= last {
+			t.Errorf("html listing rows out of order at %q:\n%s", item, page)
+		}
+		last = i
+	}
+	// Rows carry nginx's date and an exact 19-char size field, with -
+	// for directories and the byte count for files.
+	if !strings.Contains(page, "04-Mar-2024 05:06 "+fmt.Sprintf("%19s", "-")) {
+		t.Errorf("html listing lacks the padded directory row columns:\n%s", page)
+	}
+	if !strings.Contains(page, "02-Jan-2024 03:04 "+fmt.Sprintf("%19d", 15)) {
+		t.Errorf("html listing lacks the padded file row columns:\n%s", page)
 	}
 	if strings.Contains(page, ".mirror-secret") {
 		t.Errorf("html listing leaks the dotfile:\n%s", page)
@@ -259,11 +283,23 @@ func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
 	if !strings.Contains(page, `href="dists/"`) {
 		t.Errorf("html listing does not link directories with the slash form:\n%s", page)
 	}
+	if !strings.Contains(page, "</pre><hr></body>\r\n</html>\r\n") {
+		t.Errorf("html listing lacks the bare nginx-style tail:\n%s", page)
+	}
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
 		t.Errorf("Content-Type = %q, want text/html", got)
 	}
 	if got := src.readdirs.Load(); got != 1 {
 		t.Errorf("origin readdirs = %d, want 1 (the listing render)", got)
+	}
+
+	// A subdirectory listing also opens with ../ as its first row.
+	resp, sub := get(t, srv, "/dists/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dists/: status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(sub), "<h1>Index of /dists/</h1><hr><pre><a href=\"../\">../</a>\r\n") {
+		t.Errorf("subdirectory listing does not open with the ../ link:\n%s", sub)
 	}
 
 	// The repeat GET is a HIT of the same page.
@@ -273,6 +309,39 @@ func TestAutoindexHTMLRendersHumanListing(t *testing.T) {
 	}
 	if string(body) != page {
 		t.Errorf("HIT listing differs from the MISS page:\n%s", body)
+	}
+}
+
+func TestAutoindexHTMLEscapesAndTruncatesNames(t *testing.T) {
+	// Names are HTML-escaped in the visible text and URL-path escaped in
+	// the link; names longer than nginx's 50-char column truncate to 47
+	// characters plus `..>` while the href keeps the full name.
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a&b <c>.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	longName := strings.Repeat("L", 55) + ".txt"
+	if err := os.WriteFile(filepath.Join(root, longName), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, _, _ := newAutoindexServer(t, indexServerOptions{mode: domain.IndexHTML, root: root})
+
+	resp, body := get(t, srv, "/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", resp.StatusCode)
+	}
+	page := string(body)
+	if !strings.Contains(page, `href="a&amp;b%20%3Cc%3E.txt"`) {
+		t.Errorf("special-character href not escaped as expected:\n%s", page)
+	}
+	if !strings.Contains(page, ">a&amp;b &lt;c&gt;.txt</a>") {
+		t.Errorf("special-character display name not escaped as expected:\n%s", page)
+	}
+	if !strings.Contains(page, `<a href="`+longName+`">`) {
+		t.Errorf("long-name href was truncated or missing:\n%s", page)
+	}
+	if !strings.Contains(page, ">"+strings.Repeat("L", 47)+"..&gt;</a> ") {
+		t.Errorf("long-name display was not truncated to 47 chars + ..>:\n%s", page)
 	}
 }
 

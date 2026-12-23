@@ -11,8 +11,9 @@ package domain
 type IndexMode string
 
 const (
-	// IndexHTML renders a clean human-readable listing: own minimal
-	// styling, no nginx byte-compatibility (only human consumers).
+	// IndexHTML renders a bare nginx-style human-readable listing: an
+	// <hr><pre> page with a ../ parent link, no CSS, and no nginx
+	// byte-compatibility.
 	IndexHTML IndexMode = "html"
 	// IndexJSON renders the nginx autoindex_format json shape: array
 	// of {name, type, mtime, size} entries, byte-compatible so
