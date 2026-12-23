@@ -491,9 +491,10 @@ type identityJSON struct {
 }
 
 type serverJSON struct {
-	Listen         string `json:"listen"`
-	Root           string `json:"root"`
-	UnixSocketMode string `json:"unix_socket_mode"`
+	Listen          string   `json:"listen"`
+	Root            string   `json:"root"`
+	AllowedPrefixes []string `json:"allowed_prefixes"`
+	UnixSocketMode  string   `json:"unix_socket_mode"`
 }
 
 type httpJSON struct {
@@ -561,9 +562,10 @@ func (a *Admin) configDump() configJSON {
 	cfg := a.cfg
 	dump := configJSON{
 		Server: serverJSON{
-			Listen:         cfg.Server.Listen,
-			Root:           cfg.Server.Root,
-			UnixSocketMode: fmt.Sprintf("%04o", cfg.Server.UnixSocketMode),
+			Listen:          cfg.Server.Listen,
+			Root:            cfg.Server.Root,
+			AllowedPrefixes: append([]string{}, cfg.Server.AllowedPrefixes...),
+			UnixSocketMode:  fmt.Sprintf("%04o", cfg.Server.UnixSocketMode),
 		},
 		HTTP: httpJSON{
 			H2C:             cfg.HTTP.H2C,

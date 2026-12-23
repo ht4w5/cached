@@ -18,6 +18,13 @@ server:
   # flags and defaults apply.
   listen: 127.0.0.1:8080
   # root: /srv/mirror          # required: the repository root to serve
+  # allowed_prefixes:          # extra absolute filesystem prefixes that
+  #   - /spool0                # symlinks may resolve into; server.root is
+  #   - /spool1                # always allowed, and these prefixes are never
+                              # directly addressable by URL. Symlinks are
+                              # followed only while the resolved target stays
+                              # under root or one of these prefixes; anything
+                              # else is 404 (never escapes the origin).
   # unix_socket_mode: "0660"    # unix listen only; nginx's user must share
                                 # the socket's group; octal, quoted or bare
 

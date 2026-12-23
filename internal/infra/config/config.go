@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -148,6 +149,11 @@ type Server struct {
 
 	// Root is the repository root directory to serve.
 	Root string
+
+	// AllowedPrefixes are extra absolute filesystem path prefixes that
+	// symlinks may resolve into. The root itself is always allowed;
+	// prefixes are never directly addressable by URL.
+	AllowedPrefixes []string
 
 	// UnixSocketMode is applied to the socket file after listen, so the
 	// frontend's user can connect across restarts regardless of umask.
@@ -342,9 +348,10 @@ type matchFile struct {
 }
 
 type serverFile struct {
-	Listen         string `yaml:"listen"`
-	Root           string `yaml:"root"`
-	UnixSocketMode scalar `yaml:"unix_socket_mode"`
+	Listen          string   `yaml:"listen"`
+	Root            string   `yaml:"root"`
+	AllowedPrefixes []string `yaml:"allowed_prefixes"`
+	UnixSocketMode  scalar   `yaml:"unix_socket_mode"`
 }
 
 type httpFile struct {
@@ -484,6 +491,16 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, err
 		}
 		cfg.Server.UnixSocketMode = mode
+	}
+	for i, prefix := range file.Server.AllowedPrefixes {
+		key := fmt.Sprintf("server.allowed_prefixes[%d]", i)
+		if strings.TrimSpace(prefix) == "" {
+			return nil, fmt.Errorf("%s: must not be empty", key)
+		}
+		if !filepath.IsAbs(prefix) {
+			return nil, fmt.Errorf("%s: must be an absolute path (got %q)", key, prefix)
+		}
+		cfg.Server.AllowedPrefixes = append(cfg.Server.AllowedPrefixes, filepath.Clean(prefix))
 	}
 
 	if file.HTTP.H2C != nil { // absent keeps the default; explicit false is honored

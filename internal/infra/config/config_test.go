@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestLoadFlagsOnlyUsesDefaults(t *testing.T) {
 	want.Server.Root = "/srv/mirror"
 	// Config as a whole is no longer comparable (it carries the rules
 	// slice); its sections are.
-	if cfg.Server != want.Server {
+	if !reflect.DeepEqual(cfg.Server, want.Server) {
 		t.Errorf("server = %+v, want %+v", cfg.Server, want.Server)
 	}
 	if cfg.HTTP != want.HTTP {
@@ -1403,5 +1404,48 @@ admin:
 	}
 	if cfg.Admin.Listen != "127.0.0.1:9090" {
 		t.Errorf("admin listen = %q, want 127.0.0.1:9090", cfg.Admin.Listen)
+	}
+}
+
+// TestLoadAllowedPrefixes parses the allowed symlink-target prefix list,
+// cleaning each absolute path.
+func TestLoadAllowedPrefixes(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /data/mirrors
+  allowed_prefixes:
+    - /spool0/
+    - /mnt/spool1/../spool1
+`)
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"/spool0", "/mnt/spool1"}
+	if !reflect.DeepEqual(cfg.Server.AllowedPrefixes, want) {
+		t.Errorf("allowed_prefixes = %v, want %v", cfg.Server.AllowedPrefixes, want)
+	}
+}
+
+// TestLoadAllowedPrefixesValidation fail-fasts on empty or relative
+// prefixes with the offending key named.
+func TestLoadAllowedPrefixesValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty", "server:\n  root: /data/mirrors\n  allowed_prefixes: [\"\"]\n", "server.allowed_prefixes[0]: must not be empty"},
+		{"relative", "server:\n  root: /data/mirrors\n  allowed_prefixes:\n    - /spool0\n    - spool1\n", `server.allowed_prefixes[1]: must be an absolute path`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tt.body), CLI{})
+			if err == nil {
+				t.Fatal("Load succeeded, want validation error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want mentioning %q", err, tt.want)
+			}
+		})
 	}
 }

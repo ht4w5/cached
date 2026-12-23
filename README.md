@@ -120,6 +120,12 @@ forms: sizes `40GiB`, durations `30s`, socket modes `0660`. Invalid values and i
 rules abort startup naming the offending key — `--check-config` exercises that whole
 path without serving.
 
+Symlinks are followed, including absolute ones, while their resolved target stays
+under `server.root` or one of `server.allowed_prefixes` (a list of absolute
+filesystem path prefixes, e.g. `/spool0`). Allowed prefixes are only reachable
+through symlinks inside the repository — URL paths always start in `server.root` —
+and a symlink resolving anywhere else still answers 404.
+
 Rules are evaluated linearly, first match wins; conditions within one rule AND
 together; unset aspects inherit the global policy; `cache: always` overrides the
 entry-size cutoff but never the hard cap — a file that cannot fit under the cap

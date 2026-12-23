@@ -125,7 +125,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			Msg("config loaded")
 	}
 
-	origin, err := fsorigin.New(cfg.Server.Root)
+	origin, err := fsorigin.New(cfg.Server.Root, cfg.Server.AllowedPrefixes...)
 	if err != nil {
 		fmt.Fprintln(stderr, "cached:", err)
 		return 1
