@@ -10,7 +10,7 @@ The service currently probes `/etc/cached/config.yaml` when `-c/--config` is omi
 - Update current, authoritative references in `README.md`, `config.example.yaml`, and `deploy/docker-compose.yml` directly to the new path.
 - Keep the explicit `--config` command in `deploy/docker-compose.yml`: mount `./config.yaml` at `/config.yaml:ro` and run `command: ["--config", "/config.yaml"]` (no default-path reliance in the container).
 - Preserve `Load` semantics: empty path probes `DefaultPath`; absent file falls back to flags/defaults.
-- Leave historical snapshots in `PLAN.md` and `.scratch/cached/issues/02-config-foundation.md` unmodified and append a short update note to each explaining the new default.
+- Leave historical snapshots in `plans/init.md` and `.scratch/cached/issues/02-config-foundation.md` unmodified and append a short update note to each explaining the new default.
 
 ## Files to modify
 
@@ -19,7 +19,7 @@ The service currently probes `/etc/cached/config.yaml` when `-c/--config` is omi
 - `config.example.yaml` — header commands and default-path note (`cp config.example.yaml config.yaml`, run with default / `--config ./config.yaml`).
 - `deploy/docker-compose.yml` — `command: ["--config", "/config.yaml"]`, volume `./config.yaml:/config.yaml:ro`, adjust nearby comment wording that mentions `/etc/cached` context.
 - `cmd/cached/main_test.go` — update stale comment referencing the host's real `/etc/cached/config.yaml`; the `TestMain` guard behavior stays the same.
-- `PLAN.md` — append a note that the default config path is now `./config.yaml`; original references left as historical snapshot.
+- `plans/init.md` — append a note that the default config path is now `./config.yaml`; original references left as historical snapshot.
 - `.scratch/cached/issues/02-config-foundation.md` — append a `Comments` bullet noting the default path changed to `./config.yaml`; original bullet left intact.
 
 ## Reuse
@@ -35,11 +35,11 @@ The service currently probes `/etc/cached/config.yaml` when `-c/--config` is omi
 - [x] Update `config.example.yaml` header comments and default-path note.
 - [x] Update `deploy/docker-compose.yml`: explicit `--config /config.yaml`, mount `./config.yaml:/config.yaml:ro`.
 - [x] Update stale `/etc/cached` comment in `cmd/cached/main_test.go`.
-- [x] Append update notes to `PLAN.md` and `.scratch/cached/issues/02-config-foundation.md` (no direct edits to their historical references).
+- [x] Append update notes to `plans/init.md` and `.scratch/cached/issues/02-config-foundation.md` (no direct edits to their historical references).
 
 ## Verification
 
 - `go test ./...` passes.
-- `grep -rn "/etc/cached" --exclude-dir=.git .` returns only the intentionally preserved historical references in `PLAN.md` and `.scratch/cached/issues/02-config-foundation.md` (each accompanied by the appended update note).
+- `grep -rn "/etc/cached" --exclude-dir=.git .` returns only the intentionally preserved historical references in `plans/init.md` and `.scratch/cached/issues/02-config-foundation.md` (each accompanied by the appended update note).
 - Smoke test from a temp dir containing `config.yaml`: `bin/cached --check-config` with no `--config` loads the file; after removing it, flags/defaults still apply.
 - `bin/cached --help` shows the default `./config.yaml`.
