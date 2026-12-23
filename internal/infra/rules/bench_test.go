@@ -89,6 +89,9 @@ func BenchmarkMatchFirstRule(b *testing.B) {
 // and must not allocate per request — a matcher that allocates taxes
 // every request twice (allocation plus GC pressure on the hot path).
 func TestMatchScanAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation counts are inflated under -race")
+	}
 	set := mustRealisticSet(t)
 	noMatch := "/definitely/not/covered/by/any/rule/file.bin"
 	allocs := testing.AllocsPerRun(1000, func() {
