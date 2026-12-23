@@ -484,7 +484,17 @@ func TestListingIsCachedAndRevalidatedOnDirMtime(t *testing.T) {
 
 	// A file added to the directory bumps the directory's mtime: the
 	// next GET is STALE and answers with a fresh listing.
-	if err := os.WriteFile(filepath.Join(root, "pool", "added.deb"), []byte("new\n"), 0o644); err != nil {
+	poolDir := filepath.Join(root, "pool")
+	// Directory mtimes have filesystem-dependent granularity: on a
+	// coarse-timestamp filesystem the add's bump and the remove's bump
+	// can share one tick, making the remove look like a HIT. Pin each
+	// change to a distinct mtime so revalidation is observable on any
+	// filesystem.
+	addMtime := poolMTime.Add(time.Hour)
+	if err := os.WriteFile(filepath.Join(poolDir, "added.deb"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(poolDir, addMtime, addMtime); err != nil {
 		t.Fatal(err)
 	}
 	resp, body = get(t, srv, "/pool/")
@@ -502,7 +512,11 @@ func TestListingIsCachedAndRevalidatedOnDirMtime(t *testing.T) {
 	}
 
 	// Removing it bumps the mtime again: another STALE, the name gone.
-	if err := os.Remove(filepath.Join(root, "pool", "added.deb")); err != nil {
+	removeMtime := poolMTime.Add(2 * time.Hour)
+	if err := os.Remove(filepath.Join(poolDir, "added.deb")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(poolDir, removeMtime, removeMtime); err != nil {
 		t.Fatal(err)
 	}
 	resp, body = get(t, srv, "/pool/")
