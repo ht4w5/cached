@@ -13,10 +13,11 @@ disabled by default (`min_accesses: 0`), preserving existing behavior. Values `0
 defaults to `5m` and must be positive when enabled.
 
 Windows are tumbling and aligned to multiples of `access_window` since the Unix epoch
-(`floor(unixNano/access_window)`). Every serving request is recorded once per window, counting the
-current request before the threshold check; hits and misses both count. Requests `1..N-1` stream
-from the origin as normal `BYPASS`: no fill singleflight, no loader spawn, no reservation, and no
-fill counter. Request `N` opens the gate and proceeds through the normal fill pipeline; later
+(`floor(unixNano/access_window)`). Every request entering the cache lookup/fill path is recorded
+once per window, counting the current request before the threshold check; hits and misses both
+count. (Size-free `cache: never` fast paths do no cache work and are not recorded.) Requests
+`1..N-1` stream from the origin as normal `BYPASS`: no fill singleflight, no loader spawn, no
+reservation, and no fill counter. Request `N` opens the gate and proceeds through the normal fill pipeline; later
 requests in the same window keep normal `HIT` behavior. Internal fill/loader work and coalesced
 requests never record extra accesses. Rejected requests produce normal bypass accounting and leave
 rule-decision counters unchanged; the gate has its own bounded aggregate counter

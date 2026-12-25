@@ -229,15 +229,16 @@ Several cache knobs interact and should be tuned together:
 `cache.min_accesses` (default `0`, disabled) and `cache.access_window` (default
 `5m`) add a fixed-window gate before cold misses may fill. Values `0` or `1`
 disable it; `2..15` require that many requests for a path in the current tumbling
-window, aligned to multiples of `access_window` since the Unix epoch. Every serving
-request counts once per window; requests `1..N-1` stream from the origin as normal
-`BYPASS` without entering the fill singleflight, reserving bytes, or spawning an
-async loader, and request `N` proceeds through the normal fill pipeline. Hits keep
-normal `HIT` behavior. `cache: never` and oversized files keep their existing
-bypass paths; `cache: always` rules and admin `/api/refresh` are explicit operator
-overrides that bypass the gate (still subject to the hard cap); stale refills and
-directory-listing fills follow the same gate. The gate is outside the W-TinyLFU
-policy ([ADR-0005](docs/adr/0005-fixed-window-min-access-gate.md)); below-threshold
+window, aligned to multiples of `access_window` since the Unix epoch. Every request
+entering the cache lookup/fill path counts once per window (hits and misses);
+requests `1..N-1` stream from the origin as normal `BYPASS` without entering the
+fill singleflight, reserving bytes, or spawning an async loader, and request `N`
+proceeds through the normal fill pipeline. Hits keep normal `HIT` behavior.
+`cache: never` and oversized files keep their existing bypass paths;
+`cache: always` rules and admin `/api/refresh` are explicit operator overrides
+that bypass the gate (still subject to the hard cap). Directory-listing fills
+follow the same gate, while stale refills of an already-admitted entry bypass it.
+The gate is outside the W-TinyLFU policy ([ADR-0005](docs/adr/0005-fixed-window-min-access-gate.md)); below-threshold
 rejections are counted in `cached_admission_gated_total` and `/api/stats`
 `admission_gated`.
 

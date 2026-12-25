@@ -644,6 +644,12 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		return nil, fmt.Errorf("cache.access_window: must be positive when cache.min_accesses is enabled (got %q)",
 			string(file.Cache.AccessWindow))
 	}
+	// A zero window is only valid while the gate is disabled; normalize
+	// it to the default so /api/config reports the effective window the
+	// cache actually uses.
+	if cfg.Cache.AccessWindow == 0 {
+		cfg.Cache.AccessWindow = DefaultCacheAccessWindow
+	}
 	if file.Cache.WindowRatio != "" {
 		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.WindowRatio)), 64)
 		if err != nil || r <= 0 || r >= 1 {

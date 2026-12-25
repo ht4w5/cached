@@ -24,6 +24,26 @@ func (c *fixedClock) Time() time.Time { return time.Unix(0, c.now.Load()) }
 
 func (c *fixedClock) advance(d time.Duration) { c.now.Add(int64(d)) }
 
+func TestEpochForFloor(t *testing.T) {
+	// Tumbling buckets use floor(unixNano/window), including before the
+	// Unix epoch where integer division alone would truncate toward zero.
+	cases := []struct {
+		at   time.Time
+		want int64
+	}{
+		{time.Unix(10, 0), 1},
+		{time.Unix(9, 0), 0},
+		{time.Unix(-1, 0), -1},
+		{time.Unix(-10, 0), -1},
+		{time.Unix(-11, 0), -2},
+	}
+	for _, tc := range cases {
+		if got := epochFor(tc.at, 10*time.Second); got != tc.want {
+			t.Errorf("epochFor(%v, 10s) = %d, want %d", tc.at, got, tc.want)
+		}
+	}
+}
+
 func TestAccessGateThresholdAndDisabled(t *testing.T) {
 	// Threshold semantics: request N-1 is withheld, request N opens the
 	// gate, and later requests in the same window stay open.

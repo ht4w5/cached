@@ -198,7 +198,7 @@ func (s *FileServer) fillListing(name, urlPath string, decision domain.Decision,
 	// file fill path before rejecting. An `always` rule overrides the
 	// gate and hands the rendered bytes to the fill below so it is not
 	// rendered a second time.
-	var pre *renderedListing
+	var rendered *renderedListing
 	if decision == domain.DecisionMiss && !gateAllowed {
 		r, err := s.renderListingForFill(name, urlPath)
 		if err != nil {
@@ -216,7 +216,7 @@ func (s *FileServer) fillListing(name, urlPath string, decision domain.Decision,
 			s.cache.RecordAdmissionGated()
 			return s.bypassListing(listingResult{modTime: r.modTime, listing: r.listing}), nil
 		}
-		pre = &r
+		rendered = &r
 	}
 
 	v, err, _ := s.fills.sync.Do(key, func() (any, error) {
@@ -224,8 +224,8 @@ func (s *FileServer) fillListing(name, urlPath string, decision domain.Decision,
 			return listingResult{entry: entry}, nil // filled between the miss and the window
 		}
 		r := renderedListing{}
-		if pre != nil {
-			r = *pre
+		if rendered != nil {
+			r = *rendered
 		} else {
 			var rerr error
 			r, rerr = s.renderListingForFill(name, urlPath)

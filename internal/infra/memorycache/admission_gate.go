@@ -47,9 +47,6 @@ func resolveAdmissionGate(o Options) (gateOptions, error) {
 	if window == 0 {
 		window = DefaultAccessWindow
 	}
-	if o.MinAccesses >= 2 && window <= 0 {
-		return gateOptions{}, fmt.Errorf("cache access_window must be positive when min_accesses is enabled (got %v)", o.AccessWindow)
-	}
 	now := o.Now
 	if now == nil {
 		now = time.Now
@@ -154,11 +151,24 @@ func newAccessGate(minAccesses uint8, window time.Duration, widthBits int, now f
 	return g
 }
 
+// epochFor returns floor(unixNano/window), the tumbling bucket index
+// aligned to multiples of window since the Unix epoch. Go's integer
+// division truncates toward zero, so pre-epoch times step down once.
+func epochFor(now time.Time, window time.Duration) int64 {
+	n := now.UnixNano()
+	w := int64(window)
+	q := n / w
+	if n < 0 && n%w != 0 {
+		q--
+	}
+	return q
+}
+
 // allow records one access of key and reports whether its count in the
 // current fixed window has reached the threshold. Caller holds the
 // owning shard's lock.
 func (g *accessGate) allow(key string) bool {
-	epoch := g.now().UnixNano() / int64(g.window)
+	epoch := epochFor(g.now(), g.window)
 	if !g.initialized {
 		g.initialized = true
 		g.epoch = epoch

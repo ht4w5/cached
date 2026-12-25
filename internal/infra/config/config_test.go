@@ -1490,6 +1490,9 @@ func TestLoadMinAccessesAndAccessWindowDisabledBoundaries(t *testing.T) {
 		if cfg.Cache.MinAccesses < 0 || cfg.Cache.MinAccesses > 15 {
 			t.Errorf("Load(%q): min_accesses = %d, want 0..15", body, cfg.Cache.MinAccesses)
 		}
+		if cfg.Cache.AccessWindow <= 0 {
+			t.Errorf("Load(%q): access_window = %v, want the positive effective default", body, cfg.Cache.AccessWindow)
+		}
 	}
 }
 
