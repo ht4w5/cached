@@ -168,6 +168,11 @@ Notes that matter:
   change.
 - `proxy_buffering off` — the backend already serves from RAM; buffering would spill
   multi-GiB ISO responses to nginx temp files on disk for no benefit.
+- `proxy_connect_timeout 2s` — a refused connection (cached stopped, nothing
+  listening) fails immediately; this caps the other case, a blackholed peer
+  address (dropped SYNs from a dead host or container IP) that would otherwise
+  hold requests for nginx's 60s default before `error_page` hands them to
+  `@fallback`. Loopback and Unix-socket connects complete in microseconds.
 - A generous `proxy_read_timeout` (300s in the configs) — it fires only between two
   successive reads, but slow multi-GiB downloads still need room.
 - The configs carry an optional commented access-log snippet recording each
