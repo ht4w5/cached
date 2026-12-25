@@ -109,6 +109,8 @@ type cacheOptions struct {
 	maxEntrySize int64
 	syncFillMax  int64
 	shards       int
+	minAccesses  int
+	accessWindow time.Duration
 }
 
 // accountedFor recomputes the per-entry charge against the cap from the
@@ -167,7 +169,12 @@ func newCachedServerFS(t *testing.T, o cacheOptions) (*httptest.Server, *countin
 	}
 	t.Cleanup(func() { origin.Close() })
 	src := &countingSource{FileSource: origin}
-	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: o.shards})
+	cache, err := memorycache.New(memorycache.Options{
+		Cap:          o.cap,
+		Shards:       o.shards,
+		MinAccesses:  o.minAccesses,
+		AccessWindow: o.accessWindow,
+	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}
@@ -264,7 +271,12 @@ func newGatedServer(t *testing.T, o cacheOptions, name string, firstN int) (*htt
 	t.Cleanup(func() { origin.Close() })
 	src := &countingSource{FileSource: origin}
 	gate := newGatedSource(src, name, firstN)
-	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: o.shards})
+	cache, err := memorycache.New(memorycache.Options{
+		Cap:          o.cap,
+		Shards:       o.shards,
+		MinAccesses:  o.minAccesses,
+		AccessWindow: o.accessWindow,
+	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}

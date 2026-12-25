@@ -72,6 +72,11 @@ type Stats struct {
 	RuleForcedFills       int64
 	RuleAlwaysCapRefusals int64
 
+	// AdmissionGated counts completed BYPASS responses withheld by the
+	// fixed-window minimum-access gate: the path had not yet reached
+	// cache.min_accesses requests in the current access window.
+	AdmissionGated int64
+
 	// Sweep findings (ticket 10): shards the reconcile sweep found
 	// drifted, and entries the integrity sweep found corrupted and
 	// evicted. Both count every occurrence — a persistent drift trends
@@ -146,6 +151,20 @@ type Cache interface {
 	// `cache: always` fill. The metrics slice (09) reads the counters
 	// from Stats.
 	RecordRuleDecision(kind RuleDecisionKind)
+
+	// RecordAccess records one serving request against key's
+	// fixed-window access count and reports whether the minimum-access
+	// gate allows a fill. It returns true when the gate is disabled
+	// (cache.min_accesses 0 or 1) or the current window's count has
+	// reached the threshold. Callers record exactly one access per
+	// serving request (hits and misses), never from internal fill or
+	// loader work.
+	RecordAccess(key string) bool
+
+	// RecordAdmissionGated counts one BYPASS response withheld by the
+	// minimum-access gate (the path was below threshold for its
+	// current access window, so no fill, reservation, or loader ran).
+	RecordAdmissionGated()
 
 	// Evict removes the entry stored under key, reporting whether one
 	// was present. Freshness invalidates a changed entry this way

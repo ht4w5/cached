@@ -406,6 +406,8 @@ func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 			AlwaysCapRefusal: st.RuleAlwaysCapRefusals,
 		},
 
+		AdmissionGated: st.AdmissionGated,
+
 		Latency: a.metrics.LatencySummary(),
 	})
 }
@@ -431,6 +433,10 @@ type statsJSON struct {
 	Fills fillsJSON `json:"fills"`
 
 	RuleDecisions ruleDecisionsJSON `json:"rule_decisions"`
+
+	// AdmissionGated counts BYPASS responses withheld by the fixed-window
+	// minimum-access gate (no fill, reservation, or loader ran).
+	AdmissionGated int64 `json:"admission_gated"`
 
 	Latency map[string]LatencyStat `json:"latency"`
 }
@@ -514,6 +520,8 @@ type cacheJSON struct {
 	MaxSize         int64   `json:"max_size"`
 	MaxEntrySize    int64   `json:"max_entry_size"`
 	SyncFillMax     int64   `json:"sync_fill_max"`
+	MinAccesses     int     `json:"min_accesses"`
+	AccessWindow    string  `json:"access_window"`
 	Shards          int     `json:"shards"`
 	WindowRatio     float64 `json:"window_ratio"`
 	ProtectedRatio  float64 `json:"protected_ratio"`
@@ -582,6 +590,8 @@ func (a *Admin) configDump() configJSON {
 			MaxSize:         cfg.Cache.MaxSize,
 			MaxEntrySize:    cfg.Cache.MaxEntrySize,
 			SyncFillMax:     cfg.Cache.SyncFillMax,
+			MinAccesses:     cfg.Cache.MinAccesses,
+			AccessWindow:    cfg.Cache.AccessWindow.String(),
 			Shards:          cfg.Cache.Shards,
 			WindowRatio:     cfg.Cache.WindowRatio,
 			ProtectedRatio:  cfg.Cache.ProtectedRatio,

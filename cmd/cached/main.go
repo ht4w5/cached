@@ -135,6 +135,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cache, err := memorycache.New(memorycache.Options{
 		Cap:    cfg.Cache.MaxSize, // hard cap: never overridable
 		Shards: cfg.Cache.Shards,
+		// Fixed-window minimum-access admission gate: default disabled.
+		MinAccesses:  cfg.Cache.MinAccesses,
+		AccessWindow: cfg.Cache.AccessWindow,
 		// Retention (ADR-0001): window + segmented main space, a
 		// frequency sketch with aging, and byte-weightable increments.
 		WindowRatio:     cfg.Cache.WindowRatio,

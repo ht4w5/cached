@@ -207,4 +207,8 @@ origins replay as immutable (no STALE/refill); fills commit immediately
 (no concurrency, no coalescing); query strings and directory listings
 are literal paths rather than the serving layer's key normalization; and
 `max_entry_size` and the sync-fill cutoff are modeled at the same seams
-the rule layer applies them.
+the rule layer applies them. The fixed-window minimum-access admission
+gate (`cache.min_accesses` / `cache.access_window`, ADR-0005) is also
+not modeled by the simulator: it is disabled by default and the parity
+test constructs its cache with the gate disabled, so the retention policy
+and hard-cap parity results are unchanged when the gate is off.

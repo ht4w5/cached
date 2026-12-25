@@ -53,6 +53,16 @@ type Options struct {
 	// Off by design: the mode costs a hash per fill, and verification
 	// hashes the whole cache on its cadence.
 	IntegrityCheck bool
+
+	// MinAccesses and AccessWindow configure the fixed-window
+	// minimum-access admission gate. MinAccesses defaults to 0
+	// (disabled; 0 or 1 disable, 2..15 require that many accesses per
+	// tumbling epoch-aligned window). AccessWindow defaults to 5m and
+	// must not be negative. Now optionally injects the gate's clock for
+	// deterministic tests (nil uses time.Now).
+	MinAccesses  int
+	AccessWindow time.Duration
+	Now          func() time.Time
 }
 
 // Cache is a sharded, hard-capped domain.Cache.
@@ -75,6 +85,10 @@ type Cache struct {
 	ruleForcedAdmissions atomic.Int64
 	ruleForcedFills      atomic.Int64
 	ruleCapRefusals      atomic.Int64
+
+	// Fixed-window minimum-access gate: BYPASS responses withheld
+	// below threshold.
+	admissionGated atomic.Int64
 
 	// Sweep findings (ticket 10), one per drifted shard the reconcile
 	// sweep reports and one per corrupted entry the integrity sweep
@@ -105,10 +119,14 @@ func New(opts Options) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	gate, err := resolveAdmissionGate(opts)
+	if err != nil {
+		return nil, err
+	}
 	c := &Cache{shards: make([]*shard, opts.Shards), integrity: opts.IntegrityCheck}
 	quota := opts.Cap / int64(opts.Shards)
 	for i := range c.shards {
-		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro), opts.IntegrityCheck)
+		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro), opts.IntegrityCheck, gate.newGate())
 	}
 	return c, nil
 }
@@ -258,6 +276,26 @@ func (c *Cache) RecordRuleDecision(kind domain.RuleDecisionKind) {
 	}
 }
 
+// RecordAccess records one serving request in key's shard and reports
+// whether the fixed-window minimum-access gate allows a fill. A
+// disabled gate returns true without touching a sketch.
+func (c *Cache) RecordAccess(key string) bool {
+	s := c.shard(key)
+	if s.gate == nil {
+		return true
+	}
+	s.mu.Lock()
+	ok := s.gate.allow(key)
+	s.mu.Unlock()
+	return ok
+}
+
+// RecordAdmissionGated counts one BYPASS response withheld by the
+// minimum-access gate (no fill, reservation, or loader ran).
+func (c *Cache) RecordAdmissionGated() {
+	c.admissionGated.Add(1)
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
 	st := domain.Stats{
@@ -274,6 +312,8 @@ func (c *Cache) Stats() domain.Stats {
 		RuleForcedAdmissions:  c.ruleForcedAdmissions.Load(),
 		RuleForcedFills:       c.ruleForcedFills.Load(),
 		RuleAlwaysCapRefusals: c.ruleCapRefusals.Load(),
+
+		AdmissionGated: c.admissionGated.Load(),
 
 		ReconcileDrifts:   c.reconcileDrifts.Load(),
 		IntegrityFailures: c.integrityFailures.Load(),

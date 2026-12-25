@@ -86,6 +86,18 @@ cache:
                                 # request waits (MISS from RAM); larger misses stream
                                 # immediately (BYPASS) while one background loader
                                 # fills the entry — a later request HITs
+  min_accesses: 0               # fixed-window minimum-access admission gate: 0 or 1
+                                # disables it (first access may fill, current
+                                # behavior); 2..15 requires that many requests for a
+                                # path in the current tumbling window before a miss
+                                # may fill. Below-threshold requests stream BYPASS
+                                # without reserving bytes, spawning a loader, or
+                                # counting a fill. `cache: always` rules and admin
+                                # /api/refresh override the gate (the hard cap still
+                                # binds).
+  access_window: 5m             # tumbling gate window aligned to multiples of this
+                                # duration since the Unix epoch; must be positive
+                                # when min_accesses enables the gate
   shards: 32                    # fixed partition count; per-shard quota = max_size/shards.
                                 # Path-hash skew can strand at most one shard quota; fewer
                                 # shards raise the largest cacheable object and that skew

@@ -63,6 +63,12 @@ const (
 	// or below it fill synchronously; larger ones stream immediately
 	// (BYPASS) while one background loader fills the entry.
 	DefaultCacheSyncFillMax = 4 << 20
+	// DefaultCacheMinAccesses is the fixed-window minimum-access gate
+	// default: 0 disables it (0 or 1 disabled, 2..15 enabled).
+	DefaultCacheMinAccesses = memorycache.DefaultMinAccesses
+	// DefaultCacheAccessWindow is the gate's tumbling-window length
+	// default; windows align to multiples since the Unix epoch.
+	DefaultCacheAccessWindow time.Duration = memorycache.DefaultAccessWindow
 	// DefaultCacheShards partitions the cache; per-shard quota =
 	// cap/shards. That quota bounds the largest object any shard can
 	// hold, and path-hash skew can strand at most one such quota.
@@ -209,6 +215,18 @@ type Cache struct {
 	// synchronously (the request waits, then serves from RAM); larger
 	// misses stream immediately while a background loader fills.
 	SyncFillMax int64
+
+	// MinAccesses is the fixed-window minimum-access gate threshold:
+	// 0 or 1 disables it (first access may fill); 2..15 requires that
+	// many requests for a path in the current aligned access window
+	// before a miss may fill. `cache: always` rules and admin refresh
+	// bypass the gate; the hard cap is never overridable.
+	MinAccesses int
+
+	// AccessWindow is the gate's tumbling window length: windows are
+	// aligned to multiples of this duration since the Unix epoch. Must
+	// be positive when MinAccesses enables the gate.
+	AccessWindow time.Duration
 
 	// Shards partitions the cache; each shard owns a MaxSize/Shards
 	// byte quota with its own lock. Path-hash skew can strand up to one
@@ -409,6 +427,10 @@ type cacheFile struct {
 	Shards        scalar `yaml:"shards"`
 	RevalidateTTL scalar `yaml:"revalidate_ttl"`
 
+	// Fixed-window minimum-access admission gate.
+	MinAccesses  scalar `yaml:"min_accesses"`
+	AccessWindow scalar `yaml:"access_window"`
+
 	// Retention (ticket 04).
 	WindowRatio     scalar `yaml:"window_ratio"`
 	ProtectedRatio  scalar `yaml:"protected_ratio"`
@@ -563,6 +585,8 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		MaxSize:      DefaultCacheMaxSize,
 		MaxEntrySize: DefaultCacheMaxEntrySize,
 		SyncFillMax:  DefaultCacheSyncFillMax,
+		MinAccesses:  DefaultCacheMinAccesses,
+		AccessWindow: DefaultCacheAccessWindow,
 		Shards:       DefaultCacheShards,
 
 		WindowRatio:     memorycache.DefaultWindowRatio,
@@ -604,6 +628,21 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 				string(file.Cache.Shards), MaxCacheShards)
 		}
 		cfg.Cache.Shards = n
+	}
+	if file.Cache.MinAccesses != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(string(file.Cache.MinAccesses)))
+		if err != nil || n < 0 || n > memorycache.MaxMinAccesses {
+			return nil, fmt.Errorf("cache.min_accesses: invalid value %q (want 0..%d; 0 or 1 disables the gate, 2..%d enables it)",
+				string(file.Cache.MinAccesses), memorycache.MaxMinAccesses, memorycache.MaxMinAccesses)
+		}
+		cfg.Cache.MinAccesses = n
+	}
+	if err := applyDuration("cache.access_window", file.Cache.AccessWindow, &cfg.Cache.AccessWindow); err != nil {
+		return nil, err
+	}
+	if cfg.Cache.MinAccesses >= 2 && cfg.Cache.AccessWindow <= 0 {
+		return nil, fmt.Errorf("cache.access_window: must be positive when cache.min_accesses is enabled (got %q)",
+			string(file.Cache.AccessWindow))
 	}
 	if file.Cache.WindowRatio != "" {
 		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.WindowRatio)), 64)

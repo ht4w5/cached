@@ -20,7 +20,8 @@ Was uncached; this request filled it.
 _Avoid_: "cold", "first"
 
 **BYPASS**:
-Streamed from origin without being cached for this request (size cutoff, `cache: never` rule, async fill in flight, or hard-cap refusal).
+Streamed from origin without being cached for this request (size cutoff, `cache: never` rule,
+minimum-access gate, async fill in flight, or hard-cap refusal).
 _Avoid_: "skip", "passthrough", "stream"
 
 **STALE**:
@@ -88,6 +89,10 @@ An absolute filesystem path prefix that a symlink inside the served tree may res
 _Avoid_: "extra root", "alias" for the configuration concept.
 
 ### Policy
+
+**Admission gate**:
+The fixed-window minimum-access pre-fill check (`cache.min_accesses` / `cache.access_window`): a path must be requested at least N times in the current epoch-aligned tumbling window before a miss may fill; below-threshold requests stream `BYPASS` with no reservation or loader. `cache: always` and admin refresh override it, never the hard cap.
+_Avoid_: "throttle", "rate limit" (it is an admission threshold, not a request rate)
 
 **Rule**:
 An ordered config line: matchers (ANDed) plus aspect overrides; first match wins, no match → global defaults.

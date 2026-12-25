@@ -46,7 +46,12 @@ func newRulesServerRoot(t *testing.T, o cacheOptions, specs []domain.Rule, root 
 	if err != nil {
 		t.Fatalf("rules.Compile: %v", err)
 	}
-	cache, err := memorycache.New(memorycache.Options{Cap: o.cap, Shards: o.shards})
+	cache, err := memorycache.New(memorycache.Options{
+		Cap:          o.cap,
+		Shards:       o.shards,
+		MinAccesses:  o.minAccesses,
+		AccessWindow: o.accessWindow,
+	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
 	}

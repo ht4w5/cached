@@ -174,10 +174,16 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 		return s.streamOrigin(name, urlPath)
 	}
 
+	// Record this request's access once for the fixed-window gate before
+	// any lookup/fill work: hits count too (their count matters if the
+	// entry is later evicted and must be re-admitted), while misses use
+	// the returned verdict below before entering a fill.
+	gateAllowed := s.cache.RecordAccess(name)
+
 	if entry, ok := s.cache.Lookup(name); ok {
 		return s.serveEntry(name, urlPath, entry)
 	}
-	return s.fill(name, urlPath, domain.DecisionMiss)
+	return s.fill(name, urlPath, domain.DecisionMiss, gateAllowed)
 }
 
 // serveEntry answers one request that found name cached, under the
@@ -211,9 +217,11 @@ func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (Serv
 	// The origin changed under the entry: entries are immutable
 	// after admission, so evict the old one and refill a NEW
 	// entry, answering with fresh bytes as STALE (a RAM refill) or
-	// BYPASS (a streamed async refill).
+	// BYPASS (a streamed async refill). A stale refill is not a new
+	// miss admission: the access was already recorded once at request
+	// entry and the path was already admitted, so the gate is waived.
 	s.cache.Evict(name)
-	return s.fill(name, urlPath, domain.DecisionStale)
+	return s.fill(name, urlPath, domain.DecisionStale, true)
 }
 
 // windowFresh reports whether the entry's last validation is still
@@ -304,7 +312,7 @@ func (s *FileServer) planFill(aspects domain.Aspects, size int64) fillPlan {
 // one background loader fills the entry (GLOSSARY: Fill, Loader). A
 // sync fill that was not stored or failed falls back to streaming, so
 // the client always gets origin bytes.
-func (s *FileServer) fill(name, urlPath string, decision domain.Decision) (ServeFile, error) {
+func (s *FileServer) fill(name, urlPath string, decision domain.Decision, gateAllowed bool) (ServeFile, error) {
 	st, err := s.src.Stat(name)
 	if err != nil {
 		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
@@ -332,6 +340,16 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision) (Serve
 	// hard cap is NOT overridden here or anywhere: it binds inside the
 	// fill (reserve-before-read, ADR-0002).
 	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
+		return s.streamOrigin(name, urlPath)
+	}
+
+	// The fixed-window minimum-access gate: a below-threshold miss
+	// streams as a normal BYPASS and never enters the fill singleflight,
+	// spawns an async loader, reserves bytes, or counts a fill.
+	// `cache: always` and stale refills are explicit overrides; size and
+	// `cache: never` decisions above already kept their existing paths.
+	if decision == domain.DecisionMiss && aspects.Cache != domain.CacheAlways && !gateAllowed {
+		s.cache.RecordAdmissionGated()
 		return s.streamOrigin(name, urlPath)
 	}
 

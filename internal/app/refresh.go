@@ -203,9 +203,11 @@ func (s *FileServer) refreshListing(name, urlPath string) (RefreshStatus, error)
 	}
 
 	// Changed: the generated listing is immutable after admission, so
-	// evict and regenerate through the normal pipeline.
+	// evict and regenerate through the normal pipeline. Admin refresh is
+	// an explicit operator override, so the minimum-access gate is
+	// waived (still subject to the hard cap and existing rules).
 	s.cache.Evict(key)
-	file, err := s.fillListing(name, urlPath, domain.DecisionMiss)
+	file, err := s.fillListing(name, urlPath, domain.DecisionMiss, true)
 	if err != nil {
 		return "", err
 	}

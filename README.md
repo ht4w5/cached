@@ -128,9 +128,10 @@ and a symlink resolving anywhere else still answers 404.
 
 Rules are evaluated linearly, first match wins; conditions within one rule AND
 together; unset aspects inherit the global policy; `cache: always` overrides the
-entry-size cutoff but never the hard cap — a file that cannot fit under the cap
-streams (`BYPASS`) instead. The commented example set in `config.example.yaml` shows
-each matcher and aspect; the semantics live in `docs/adr/0003`.
+entry-size cutoff and the `cache.min_accesses` admission gate but never the hard
+cap — a file that cannot fit under the cap streams (`BYPASS`) instead. The
+commented example set in `config.example.yaml` shows each matcher and aspect; the
+semantics live in `docs/adr/0003`.
 
 Config and rule changes are restart-only in v1 — restart the process (or
 `docker compose restart cached`) to pick them up. The cache is memory-only: every
@@ -223,6 +224,23 @@ Several cache knobs interact and should be tuned together:
   `sketch_aging_adds` preserves the legacy width-derived `cells/2` pace. Tune with
   a replay, not memory footprint alone.
 
+### Minimum-access admission gate
+
+`cache.min_accesses` (default `0`, disabled) and `cache.access_window` (default
+`5m`) add a fixed-window gate before cold misses may fill. Values `0` or `1`
+disable it; `2..15` require that many requests for a path in the current tumbling
+window, aligned to multiples of `access_window` since the Unix epoch. Every serving
+request counts once per window; requests `1..N-1` stream from the origin as normal
+`BYPASS` without entering the fill singleflight, reserving bytes, or spawning an
+async loader, and request `N` proceeds through the normal fill pipeline. Hits keep
+normal `HIT` behavior. `cache: never` and oversized files keep their existing
+bypass paths; `cache: always` rules and admin `/api/refresh` are explicit operator
+overrides that bypass the gate (still subject to the hard cap); stale refills and
+directory-listing fills follow the same gate. The gate is outside the W-TinyLFU
+policy ([ADR-0005](docs/adr/0005-fixed-window-min-access-gate.md)); below-threshold
+rejections are counted in `cached_admission_gated_total` and `/api/stats`
+`admission_gated`.
+
 ## Admin API
 
 A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it, and
@@ -245,8 +263,8 @@ Metrics are bounded-cardinality aggregates only (no per-file series):
 `cached_entries`, `cached_accounted_bytes` / `cached_reserved_bytes` (total and per
 shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
 counters, `cached_build_info{version=...,commit=...,build_date=...,dirty=...,go_version=...,platform=...}`
-(one series), and the sweep findings `cached_reconcile_drift_total` /
-`cached_integrity_failures_total`.
+(one series), `cached_admission_gated_total`, and the sweep findings
+`cached_reconcile_drift_total` / `cached_integrity_failures_total`.
 
 > **Exposure warning:** there is no authentication in v1. The design stance is a
 > private mirror VLAN. On shared hosts, bind the admin listener to loopback
@@ -284,4 +302,5 @@ backend's own responses, so the same `curl` works against the listen address dir
 - [GLOSSARY.md](GLOSSARY.md) — serving decisions, freshness actions, cache
   structure, filling.
 - [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
-  hard cap, `0003` linear first-match-wins rules.
+  hard cap, `0003` linear first-match-wins rules, `0005` fixed-window
+  minimum-access admission gate.

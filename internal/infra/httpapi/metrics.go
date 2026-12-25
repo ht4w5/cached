@@ -103,6 +103,7 @@ type Metrics struct {
 	ruleDecision    map[domain.RuleDecisionKind]*metrics.Counter
 	reconcileDrift  *metrics.Counter // ticket 10: shards found drifted
 	integrityFailed *metrics.Counter // ticket 10: corrupted entries evicted
+	admissionGated  *metrics.Counter // fixed-window minimum-access gate bypasses
 
 	// snap is the snapshot the scrape-time gauges read.
 	snap atomic.Pointer[metricSnapshot]
@@ -166,6 +167,9 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 		identity.Version(), identity.Commit(), identity.BuildDate(),
 		identity.Dirty(), identity.GoVersion(), identity.Platform()),
 		func() float64 { return 1 })
+
+	// Fixed-window minimum-access gate: below-threshold BYPASS responses.
+	m.admissionGated = m.set.NewCounter("cached_admission_gated_total")
 
 	// Ticket 10's sweep metrics (accounting drift, opt-in integrity
 	// failures), pre-registered at zero since ticket 09 so scrapes
@@ -240,6 +244,9 @@ func (m *Metrics) refresh() {
 	m.ruleDecision[domain.RuleForcedAdmission].Set(uint64(st.RuleForcedAdmissions))
 	m.ruleDecision[domain.RuleForcedFill].Set(uint64(st.RuleForcedFills))
 	m.ruleDecision[domain.RuleAlwaysCapRefusal].Set(uint64(st.RuleAlwaysCapRefusals))
+
+	// Fixed-window minimum-access gate bypasses, from the same snapshot.
+	m.admissionGated.Set(uint64(st.AdmissionGated))
 
 	// The sweeps' findings, from the same snapshot as everything
 	// else — the cache's atomics stay the single source of truth.

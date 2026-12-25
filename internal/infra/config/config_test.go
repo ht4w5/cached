@@ -58,6 +58,8 @@ func wantDefaults() Config {
 			MaxSize:      1 << 30,
 			MaxEntrySize: 1 << 30,
 			SyncFillMax:  4 << 20,
+			MinAccesses:  DefaultCacheMinAccesses,
+			AccessWindow: DefaultCacheAccessWindow,
 			Shards:       32,
 
 			WindowRatio:     memorycache.DefaultWindowRatio,
@@ -1445,6 +1447,75 @@ func TestLoadAllowedPrefixesValidation(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %q, want mentioning %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadMinAccessesAndAccessWindow parses the fixed-window gate knobs
+// and keeps both values visible in the effective config.
+func TestLoadMinAccessesAndAccessWindow(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  root: /srv/mirror
+cache:
+  min_accesses: 2
+  access_window: 30s
+`)
+	cfg, err := Load(path, CLI{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.MinAccesses != 2 {
+		t.Errorf("min_accesses = %d, want 2", cfg.Cache.MinAccesses)
+	}
+	if cfg.Cache.AccessWindow != 30*time.Second {
+		t.Errorf("access_window = %v, want 30s", cfg.Cache.AccessWindow)
+	}
+}
+
+// TestLoadMinAccessesAndAccessWindowDisabledBoundaries: 0 and 1 disable
+// the gate, 15 is the highest valid threshold, and a disabled gate may
+// leave access_window at zero explicitly.
+func TestLoadMinAccessesAndAccessWindowDisabledBoundaries(t *testing.T) {
+	for _, body := range []string{
+		"cache:\n  min_accesses: 0\n  access_window: 0s\n",
+		"cache:\n  min_accesses: 1\n  access_window: 0s\n",
+		"cache:\n  min_accesses: 15\n  access_window: 1ms\n",
+	} {
+		cfg, err := Load(writeConfig(t, "server:\n  root: /srv/mirror\n"+body), CLI{})
+		if err != nil {
+			t.Fatalf("Load(%q): %v, want success", body, err)
+		}
+		if cfg.Cache.MinAccesses < 0 || cfg.Cache.MinAccesses > 15 {
+			t.Errorf("Load(%q): min_accesses = %d, want 0..15", body, cfg.Cache.MinAccesses)
+		}
+	}
+}
+
+// TestLoadMinAccessesAndAccessWindowValidation: malformed or
+// out-of-range values fail with the offending key named.
+func TestLoadMinAccessesAndAccessWindowValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"negative min_accesses", "cache:\n  min_accesses: -1\n", "cache.min_accesses"},
+		{"min_accesses above 15", "cache:\n  min_accesses: 16\n", "cache.min_accesses"},
+		{"non-integer min_accesses", "cache:\n  min_accesses: 2.5\n", "cache.min_accesses"},
+		{"garbage min_accesses", "cache:\n  min_accesses: many\n", "cache.min_accesses"},
+		{"garbage access_window", "cache:\n  access_window: soon\n", "cache.access_window"},
+		{"negative access_window", "cache:\n  access_window: -1s\n", "cache.access_window"},
+		{"zero access_window enabled", "cache:\n  min_accesses: 2\n  access_window: 0s\n", "cache.access_window"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, "server:\n  root: /srv/mirror\n"+tt.body), CLI{})
+			if err == nil {
+				t.Fatal("Load succeeded, want validation error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want naming %q", err, tt.want)
 			}
 		})
 	}

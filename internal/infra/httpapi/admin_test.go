@@ -51,6 +51,13 @@ type adminFixture struct {
 // The fixture repository is the one from handler_test.go.
 func newAdminFixture(t *testing.T, cfgYAML string) *adminFixture {
 	t.Helper()
+	return newAdminFixtureWithClock(t, cfgYAML, nil)
+}
+
+// newAdminFixtureWithClock is newAdminFixture with an injectable gate
+// clock (nil uses the real time), so window rotations are deterministic.
+func newAdminFixtureWithClock(t *testing.T, cfgYAML string, now func() time.Time) *adminFixture {
+	t.Helper()
 	root := newFixtureRepo(t)
 
 	var path string
@@ -75,10 +82,13 @@ func newAdminFixture(t *testing.T, cfgYAML string) *adminFixture {
 	cache, err := memorycache.New(memorycache.Options{
 		Cap:             cfg.Cache.MaxSize,
 		Shards:          cfg.Cache.Shards,
+		MinAccesses:     cfg.Cache.MinAccesses,
+		AccessWindow:    cfg.Cache.AccessWindow,
 		WindowRatio:     cfg.Cache.WindowRatio,
 		ProtectedRatio:  cfg.Cache.ProtectedRatio,
 		SketchWidthBits: cfg.Cache.SketchWidthBits,
 		AdmissionWeight: cfg.Cache.AdmissionWeight,
+		Now:             now,
 	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)

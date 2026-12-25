@@ -62,10 +62,15 @@ func (s *FileServer) dirListingRequest(name, urlPath string) (ServeFile, error) 
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
 		return s.generateListing(name, urlPath) // pure BYPASS: no lookup, no store, no fill task
 	}
+
+	// Record this listing request's access once for the fixed-window
+	// gate before lookup/fill work; hits count too for future windows.
+	gateAllowed := s.cache.RecordAccess(key)
+
 	if entry, ok := s.cache.Lookup(key); ok {
 		return s.serveListingEntry(name, urlPath, key, entry)
 	}
-	return s.fillListing(name, urlPath, domain.DecisionMiss)
+	return s.fillListing(name, urlPath, domain.DecisionMiss, gateAllowed)
 }
 
 // serveListingEntry answers one request that found the listing cached,
@@ -96,9 +101,12 @@ func (s *FileServer) serveListingEntry(name, urlPath, key string, entry *domain.
 		return s.listingFromEntry(entry, domain.DecisionHit), nil
 	}
 	// The directory changed: evict the old listing and regenerate
-	// a NEW entry, answering with fresh bytes as STALE.
+	// a NEW entry, answering with fresh bytes as STALE. Like a stale
+	// file refill this is not a new miss admission: the access was
+	// recorded once at request entry and the path was already admitted,
+	// so the gate is waived.
 	s.cache.Evict(key)
-	return s.fillListing(name, urlPath, domain.DecisionStale)
+	return s.fillListing(name, urlPath, domain.DecisionStale, true)
 }
 
 // revalidateListing guards one cached listing against its directory:
@@ -137,6 +145,34 @@ type listingResult struct {
 	listing []byte
 }
 
+// renderedListing is one stat + rendered directory sweep used both by
+// the gated miss pre-check (listings resolve size-bound rules from the
+// rendered length) and by the normal fill path.
+type renderedListing struct {
+	modTime time.Time
+	listing []byte
+}
+
+// renderListingForFill stats the directory and renders listed content
+// with the fill path's error semantics.
+func (s *FileServer) renderListingForFill(name, urlPath string) (renderedListing, error) {
+	st, err := s.src.Stat(name)
+	if err != nil {
+		return renderedListing{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+	}
+	if !st.IsDir {
+		return renderedListing{}, fmt.Errorf("%w: %s is not a directory", ErrNotFound, urlPath)
+	}
+	listing, err := s.renderListing(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return renderedListing{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+		}
+		return renderedListing{}, fmt.Errorf("render listing %s: %w", urlPath, err)
+	}
+	return renderedListing{modTime: st.ModTime, listing: listing}, nil
+}
+
 // fillListing generates and stores one listing for a miss (or a stale
 // hit): the per-key singleflight dedupes concurrent renders of the
 // same directory, and the store runs through the same
@@ -148,45 +184,74 @@ type listingResult struct {
 // render IS the origin read, so a failed render answers 404 (the
 // directory vanished or is no longer a directory) or surfaces as an
 // error, never as a second origin attempt.
-func (s *FileServer) fillListing(name, urlPath string, decision domain.Decision) (ServeFile, error) {
+//
+// The minimum-access gate applies to listing misses like file misses:
+// when the path is below threshold it is rendered to resolve size-bound
+// rules, then served BYPASS without entering the fill singleflight,
+// reserving bytes, or counting a fill. `cache: never`, the cutoff, and
+// `cache: always` keep their existing precedence over the gate.
+func (s *FileServer) fillListing(name, urlPath string, decision domain.Decision, gateAllowed bool) (ServeFile, error) {
 	key := domain.ListingKey(name)
+
+	// Closed gate on a new miss: render first (listings match size-bound
+	// rules by rendered length) and apply the same rule ordering as the
+	// file fill path before rejecting. An `always` rule overrides the
+	// gate and hands the rendered bytes to the fill below so it is not
+	// rendered a second time.
+	var pre *renderedListing
+	if decision == domain.DecisionMiss && !gateAllowed {
+		r, err := s.renderListingForFill(name, urlPath)
+		if err != nil {
+			return ServeFile{}, err
+		}
+		aspects := s.rules.Match(urlPath, int64(len(r.listing)), domain.PathTypeDir)
+		if aspects.Cache == domain.CacheNever {
+			s.cache.RecordRuleDecision(domain.RuleNeverBypass)
+			return s.bypassListing(listingResult{modTime: r.modTime, listing: r.listing}), nil
+		}
+		if aspects.Cache != domain.CacheAlways && int64(len(r.listing)) > s.maxEntrySize {
+			return s.bypassListing(listingResult{modTime: r.modTime, listing: r.listing}), nil
+		}
+		if aspects.Cache != domain.CacheAlways {
+			s.cache.RecordAdmissionGated()
+			return s.bypassListing(listingResult{modTime: r.modTime, listing: r.listing}), nil
+		}
+		pre = &r
+	}
+
 	v, err, _ := s.fills.sync.Do(key, func() (any, error) {
 		if entry, ok := s.cache.Lookup(key); ok {
 			return listingResult{entry: entry}, nil // filled between the miss and the window
 		}
-		st, err := s.src.Stat(name)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
-		}
-		if !st.IsDir {
-			return nil, fmt.Errorf("%w: %s is not a directory", ErrNotFound, urlPath)
-		}
-		listing, err := s.renderListing(name)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
+		r := renderedListing{}
+		if pre != nil {
+			r = *pre
+		} else {
+			var rerr error
+			r, rerr = s.renderListingForFill(name, urlPath)
+			if rerr != nil {
+				return nil, rerr
 			}
-			return nil, fmt.Errorf("render listing %s: %w", urlPath, err)
 		}
-		aspects := s.rules.Match(urlPath, int64(len(listing)), domain.PathTypeDir)
+		aspects := s.rules.Match(urlPath, int64(len(r.listing)), domain.PathTypeDir)
 		if aspects.Cache == domain.CacheNever {
 			s.cache.RecordRuleDecision(domain.RuleNeverBypass)
-			return listingResult{modTime: st.ModTime, listing: listing}, nil
+			return listingResult{modTime: r.modTime, listing: r.listing}, nil
 		}
-		if aspects.Cache != domain.CacheAlways && int64(len(listing)) > s.maxEntrySize {
-			return listingResult{modTime: st.ModTime, listing: listing}, nil // over the cutoff: serve, never store
+		if aspects.Cache != domain.CacheAlways && int64(len(r.listing)) > s.maxEntrySize {
+			return listingResult{modTime: r.modTime, listing: r.listing}, nil // over the cutoff: serve, never store
 		}
 		entry, stored, ferr := s.fillEntry(key, &listingFile{
-			Reader:  bytes.NewReader(listing),
-			size:    int64(len(listing)),
-			modTime: st.ModTime, // the listing's Last-Modified/ETag source
+			Reader:  bytes.NewReader(r.listing),
+			size:    int64(len(r.listing)),
+			modTime: r.modTime, // the listing's Last-Modified/ETag source
 		}, fillPlan{admitForced: aspects.Cache == domain.CacheAlways})
 		s.cache.RecordFill(domain.FillSync)
 		if ferr != nil {
 			return nil, ferr
 		}
 		if !stored {
-			return listingResult{modTime: st.ModTime, listing: listing}, nil
+			return listingResult{modTime: r.modTime, listing: r.listing}, nil
 		}
 		return listingResult{entry: entry}, nil
 	})

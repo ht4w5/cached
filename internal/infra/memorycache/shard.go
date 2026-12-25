@@ -19,6 +19,10 @@ type shard struct {
 	policy  domain.Policy
 	acc     account
 
+	// gate is the shard's fixed-window minimum-access counter, nil when
+	// the gate is disabled. Access runs under mu alongside policy work.
+	gate *accessGate
+
 	// integrity reports whether admission checksums are computed
 	// (ticket 10's opt-in mode): commit stamps each entry's CRC32C
 	// when it is on. Fixed at construction, read-only afterwards.
@@ -27,11 +31,12 @@ type shard struct {
 	evictions atomic.Int64
 }
 
-func newShard(quota int64, policy domain.Policy, integrity bool) *shard {
+func newShard(quota int64, policy domain.Policy, integrity bool, gate *accessGate) *shard {
 	return &shard{
 		entries:   make(map[string]*domain.Entry),
 		policy:    policy,
 		acc:       account{quota: quota},
+		gate:      gate,
 		integrity: integrity,
 	}
 }
