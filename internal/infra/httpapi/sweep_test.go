@@ -74,13 +74,14 @@ func newSweepFixture(t *testing.T, cfgYAML string) *sweepFixture {
 	src := &countingSource{FileSource: origin}
 
 	cache, err := memorycache.New(memorycache.Options{
-		Cap:             cfg.Cache.MaxSize,
-		Shards:          cfg.Cache.Shards,
-		WindowRatio:     cfg.Cache.WindowRatio,
-		ProtectedRatio:  cfg.Cache.ProtectedRatio,
-		SketchWidthBits: cfg.Cache.SketchWidthBits,
-		AdmissionWeight: cfg.Cache.AdmissionWeight,
-		IntegrityCheck:  cfg.Cache.IntegrityCheck,
+		Cap:              cfg.Cache.MaxSize,
+		Shards:           cfg.Cache.Shards,
+		MaxReservedRatio: cfg.Cache.MaxReservedRatio,
+		WindowRatio:      cfg.Cache.WindowRatio,
+		ProtectedRatio:   cfg.Cache.ProtectedRatio,
+		SketchWidthBits:  cfg.Cache.SketchWidthBits,
+		AdmissionWeight:  cfg.Cache.AdmissionWeight,
+		IntegrityCheck:   cfg.Cache.IntegrityCheck,
 	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)

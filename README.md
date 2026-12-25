@@ -247,6 +247,38 @@ The gate is outside the W-TinyLFU policy ([ADR-0005](docs/adr/0005-fixed-window-
 rejections are counted in `cached_admission_gated_total` and `/api/stats`
 `admission_gated`.
 
+### Reservation-budget safety net
+
+Even with the hard cap enforced, reserve-before-read fills can let in-flight
+reservations consume nearly the whole quota (observed 68.3 GB reserved vs
+0.36 GB accounted on a 64 GiB cache), forcing committed entries to be evicted
+to satisfy them and collapsing hit rate. `cache.max_reserved_ratio` (default
+`0`, disabled) caps each shard's in-flight reservations at
+`floor(shard quota * max_reserved_ratio)`, where `shard quota =
+cache.max_size / cache.shards`. On 64 GiB / 8 shards the quota is 8 GiB/shard,
+so ratio `0.25` allows 2 GiB/shard (16 GiB cache-wide); `0.25` is the suggested
+production value. Pick a ratio whose per-shard budget covers
+`max_entry_size + 256B entry overhead + key bytes`; startup and
+`--check-config` warn when the budget is below `max_entry_size + entry
+overhead`.
+
+When a new fill's reservation would make `reserved + need` exceed the shard
+budget, the reservation is refused before any eviction loop runs: committed
+entries remain stored and keep serving `HIT`s, the request streams from origin
+as normal `BYPASS` (no HTTP error), and accounting and pressure-eviction
+counters are unchanged. A single fill whose need exceeds the budget is refused
+the same way. The hard cap (`accounted + reserved <= max_size`) remains
+absolute and unchanged. `cache: always` and admin `/api/refresh` still obey the
+reservation budget, falling back to streaming; stale refills, sync fills, async
+loaders, and directory-listing fills all pass through the same pipeline.
+Refusals are counted in `cached_reservation_refused_total` and `/api/stats`
+`reservation_refused`. Valid values are `0` or strictly `0 < ratio < 1`
+(negative, `>= 1`, NaN/Inf, and non-numeric values are rejected). This is an
+availability guard outside the W-TinyLFU policy
+([ADR-0006](docs/adr/0006-reservation-budget-safety-net.md)); at ratio `0`
+behavior and replay/retention parity are unchanged. Bounding async-loader
+concurrency separately remains a possible follow-up.
+
 ## Admin API
 
 A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it, and
@@ -269,7 +301,8 @@ Metrics are bounded-cardinality aggregates only (no per-file series):
 `cached_entries`, `cached_accounted_bytes` / `cached_reserved_bytes` (total and per
 shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
 counters, `cached_build_info{version=...,commit=...,build_date=...,dirty=...,go_version=...,platform=...}`
-(one series), `cached_admission_gated_total`, and the sweep findings
+(one series), `cached_admission_gated_total`, `cached_reservation_refused_total`,
+and the sweep findings
 `cached_reconcile_drift_total` / `cached_integrity_failures_total`.
 
 > **Exposure warning:** there is no authentication in v1. The design stance is a
@@ -309,4 +342,4 @@ backend's own responses, so the same `curl` works against the listen address dir
   structure, filling.
 - [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
   hard cap, `0003` linear first-match-wins rules, `0005` fixed-window
-  minimum-access admission gate.
+  minimum-access admission gate, `0006` reservation-budget safety net.

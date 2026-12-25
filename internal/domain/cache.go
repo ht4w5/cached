@@ -8,6 +8,15 @@ import "errors"
 // warn — the cap is never overridable by anything (PLAN, two limits).
 var ErrCapRefused = errors.New("cannot fit under the hard cap")
 
+// ErrReservationRefused reports a forced fill refused by the optional
+// per-shard reservation-budget safety net: adding the fill's accounted
+// bytes to the in-flight reservations would exceed the shard's
+// reservation budget, so the entry was not stored and the caller must
+// stream instead (BYPASS). It is distinct from ErrCapRefused: the hard
+// cap was not the binding constraint, so hard-cap refusal counters must
+// not move.
+var ErrReservationRefused = errors.New("reservation budget refused")
+
 // Decision values for the Cached-Status response header, exactly as the
 // GLOSSARY fixes them: HIT, MISS, BYPASS, and (since the freshness
 // slice) STALE.
@@ -77,6 +86,12 @@ type Stats struct {
 	// cache.min_accesses requests in the current access window.
 	AdmissionGated int64
 
+	// ReservationRefusals counts fills whose reservation was refused by
+	// the optional per-shard reservation-budget safety net before any
+	// committed entry was evicted. Hard-cap refusals (need > shard
+	// quota), policy rejections, and gate rejections do not count here.
+	ReservationRefusals int64
+
 	// Sweep findings (ticket 10): shards the reconcile sweep found
 	// drifted, and entries the integrity sweep found corrupted and
 	// evicted. Both count every occurrence — a persistent drift trends
@@ -104,8 +119,9 @@ type Cache interface {
 	//
 	//	entry, true,  nil — stored; serve the response from RAM
 	//	nil,   false, nil — not stored (not admitted, cannot fit under
-	//	                     the cap, or the file grew mid-read); stream
-	//	                     from the origin instead (BYPASS)
+	//	                     the cap, the reservation budget was reached,
+	//	                     or the file grew mid-read); stream from the
+	//	                     origin instead (BYPASS)
 	//	nil,   false, err  — the origin read failed and the reservation
 	//	                     was released; stream from the origin instead
 	//
@@ -119,7 +135,10 @@ type Cache interface {
 	// still records the access. The hard cap still binds (ADR-0002):
 	// a candidate that cannot fit under it reports ErrCapRefused and
 	// is not stored; the caller streams instead (BYPASS) and counts
-	// the warn.
+	// the warn. The optional reservation-budget safety net also binds:
+	// a candidate refused by it reports ErrReservationRefused and the
+	// caller likewise streams instead (BYPASS), without counting a
+	// hard-cap refusal.
 	FillAlways(key string, f File) (*Entry, bool, error)
 
 	// RecordHit counts one completed HIT response of bodyBytes served

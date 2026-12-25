@@ -55,12 +55,13 @@ func wantDefaults() Config {
 		},
 		Log: Log{Level: "info", Format: "json"},
 		Cache: Cache{
-			MaxSize:      1 << 30,
-			MaxEntrySize: 1 << 30,
-			SyncFillMax:  4 << 20,
-			MinAccesses:  DefaultCacheMinAccesses,
-			AccessWindow: DefaultCacheAccessWindow,
-			Shards:       32,
+			MaxSize:          1 << 30,
+			MaxEntrySize:     1 << 30,
+			MaxReservedRatio: 0,
+			SyncFillMax:      4 << 20,
+			MinAccesses:      DefaultCacheMinAccesses,
+			AccessWindow:     DefaultCacheAccessWindow,
+			Shards:           32,
 
 			WindowRatio:     memorycache.DefaultWindowRatio,
 			ProtectedRatio:  memorycache.DefaultProtectedRatio,
@@ -581,6 +582,9 @@ func TestLoadCacheDefaults(t *testing.T) {
 	if cfg.Cache.MaxEntrySize != 1<<30 {
 		t.Errorf("cache max entry size = %d, want the 1GiB default", cfg.Cache.MaxEntrySize)
 	}
+	if cfg.Cache.MaxReservedRatio != 0 {
+		t.Errorf("cache max reserved ratio = %g, want the 0 default (disabled)", cfg.Cache.MaxReservedRatio)
+	}
 	if cfg.Cache.SyncFillMax != 4<<20 {
 		t.Errorf("cache sync fill max = %d, want the 4MiB default", cfg.Cache.SyncFillMax)
 	}
@@ -589,6 +593,159 @@ func TestLoadCacheDefaults(t *testing.T) {
 	}
 	if cfg.Cache.RevalidateTTL != 0 {
 		t.Errorf("cache revalidate ttl = %v, want the 0s default (revalidate every hit)", cfg.Cache.RevalidateTTL)
+	}
+}
+
+func TestExampleConfigDocumentsMaxReservedRatio(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "config.example.yaml"))
+	if err != nil {
+		t.Fatalf("read config.example.yaml: %v", err)
+	}
+	text := string(data)
+	for _, want := range []string{
+		"max_reserved_ratio: 0",
+		"0.25",
+		"max_entry_size",
+		"BYPASS",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("config.example.yaml missing %q", want)
+		}
+	}
+}
+
+func TestLoadCacheMaxReservedRatio(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want float64
+	}{
+		{"explicit zero", "cache:\n  max_reserved_ratio: 0\n", 0},
+		{"negative zero disabled", "cache:\n  max_reserved_ratio: -0.0\n", 0},
+		{"production recommendation", "cache:\n  max_reserved_ratio: 0.25\n", 0.25},
+		{"tiny positive accepted", "cache:\n  max_reserved_ratio: 0.0000001\n", 0.0000001},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Cache.MaxReservedRatio != tt.want {
+				t.Errorf("cache.max_reserved_ratio = %g, want %g", cfg.Cache.MaxReservedRatio, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidMaxReservedRatioFailsWithKeyName(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		val  string
+	}{
+		{"negative", "-0.1"},
+		{"one", "1"},
+		{"above one", "1.5"},
+		{"nan quoted", `"NaN"`},
+		{"nan yaml", ".nan"},
+		{"positive inf", ".inf"},
+		{"negative inf", "-.inf"},
+		{"quoted inf", `"+Inf"`},
+		{"non-number", "quarter"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := "cache:\n  max_reserved_ratio: " + tt.val + "\n"
+			_, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"})
+			if err == nil {
+				t.Fatalf("Load(%q) succeeded, want error", body)
+			}
+			if !strings.Contains(err.Error(), "cache.max_reserved_ratio") {
+				t.Errorf("error = %q, want naming cache.max_reserved_ratio", err)
+			}
+		})
+	}
+}
+
+func TestLoadWarnsWhenReservationBudgetBelowMaxEntry(t *testing.T) {
+	// 40GiB/8 shards = 5GiB quota; ratio 0.1 gives a 512MiB per-shard
+	// reservation budget, far below the 4GiB max_entry_size + overhead.
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  shards: 8
+  max_entry_size: 4GiB
+  max_reserved_ratio: 0.1
+`)
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("warnings = %v, want exactly one reservation-budget warning", cfg.Warnings)
+	}
+	w := cfg.Warnings[0]
+	for _, want := range []string{
+		"cache.max_reserved_ratio",
+		"per-shard reservation budget",
+		"536870912 bytes",
+		"cache.max_entry_size",
+		"entry overhead",
+		"BYPASS",
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warning = %q, want containing %q", w, want)
+		}
+	}
+}
+
+func TestLoadNoReservationBudgetWarningWhenDisabledOrEnough(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{"disabled ratio", "cache:\n  max_size: 40GiB\n  shards: 8\n  max_entry_size: 4GiB\n  max_reserved_ratio: 0\n"},
+		{"budget covers max entry", "cache:\n  max_size: 40GiB\n  shards: 8\n  max_entry_size: 1GiB\n  max_reserved_ratio: 0.25\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, tt.body), CLI{Root: "/srv/mirror"})
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if len(cfg.Warnings) != 0 {
+				t.Errorf("warnings = %v, want none", cfg.Warnings)
+			}
+		})
+	}
+}
+
+func TestLoadEmitsBothCacheCouplingWarningsIndependently(t *testing.T) {
+	// max_entry_size 6GiB exceeds the 5GiB shard quota (existing warning)
+	// and ratio 0.25 gives only a 1.25GiB reservation budget (new warning):
+	// both constraints bind, with distinct fixes, so both warn.
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  shards: 8
+  max_entry_size: 6GiB
+  max_reserved_ratio: 0.25
+`)
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 2 {
+		t.Fatalf("warnings = %v, want both max_entry_size and reservation-budget warnings", cfg.Warnings)
+	}
+	var sawEntry, sawBudget bool
+	for _, w := range cfg.Warnings {
+		if strings.Contains(w, "cache.max_entry_size") && strings.Contains(w, "effective per-shard object limit") {
+			sawEntry = true
+		}
+		if strings.Contains(w, "cache.max_reserved_ratio") && strings.Contains(w, "per-shard reservation budget") {
+			sawBudget = true
+		}
+	}
+	if !sawEntry || !sawBudget {
+		t.Errorf("warnings = %v, want one of each kind", cfg.Warnings)
 	}
 }
 

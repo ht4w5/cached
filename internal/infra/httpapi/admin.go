@@ -406,7 +406,8 @@ func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 			AlwaysCapRefusal: st.RuleAlwaysCapRefusals,
 		},
 
-		AdmissionGated: st.AdmissionGated,
+		AdmissionGated:     st.AdmissionGated,
+		ReservationRefused: st.ReservationRefusals,
 
 		Latency: a.metrics.LatencySummary(),
 	})
@@ -437,6 +438,12 @@ type statsJSON struct {
 	// AdmissionGated counts BYPASS responses withheld by the fixed-window
 	// minimum-access gate (no fill, reservation, or loader ran).
 	AdmissionGated int64 `json:"admission_gated"`
+
+	// ReservationRefused counts fills refused by the optional per-shard
+	// reservation-budget safety net before any committed entry was
+	// evicted (the request streams BYPASS; the hard cap was not the
+	// binding constraint).
+	ReservationRefused int64 `json:"reservation_refused"`
 
 	Latency map[string]LatencyStat `json:"latency"`
 }
@@ -517,18 +524,19 @@ type adminJSON struct {
 }
 
 type cacheJSON struct {
-	MaxSize         int64   `json:"max_size"`
-	MaxEntrySize    int64   `json:"max_entry_size"`
-	SyncFillMax     int64   `json:"sync_fill_max"`
-	MinAccesses     int     `json:"min_accesses"`
-	AccessWindow    string  `json:"access_window"`
-	Shards          int     `json:"shards"`
-	WindowRatio     float64 `json:"window_ratio"`
-	ProtectedRatio  float64 `json:"protected_ratio"`
-	SketchWidthBits int     `json:"sketch_width_bits"`
-	SketchAgingAdds uint64  `json:"sketch_aging_adds"`
-	AdmissionWeight string  `json:"admission_weight"`
-	RevalidateTTL   string  `json:"revalidate_ttl"`
+	MaxSize          int64   `json:"max_size"`
+	MaxEntrySize     int64   `json:"max_entry_size"`
+	MaxReservedRatio float64 `json:"max_reserved_ratio"`
+	SyncFillMax      int64   `json:"sync_fill_max"`
+	MinAccesses      int     `json:"min_accesses"`
+	AccessWindow     string  `json:"access_window"`
+	Shards           int     `json:"shards"`
+	WindowRatio      float64 `json:"window_ratio"`
+	ProtectedRatio   float64 `json:"protected_ratio"`
+	SketchWidthBits  int     `json:"sketch_width_bits"`
+	SketchAgingAdds  uint64  `json:"sketch_aging_adds"`
+	AdmissionWeight  string  `json:"admission_weight"`
+	RevalidateTTL    string  `json:"revalidate_ttl"`
 
 	// Self-audit sweeps (ticket 10): durations as Go duration text,
 	// with the same zero semantics as the config keys (0s = the sweep
@@ -587,18 +595,19 @@ func (a *Admin) configDump() configJSON {
 			Listen: cfg.Admin.Listen,
 		},
 		Cache: cacheJSON{
-			MaxSize:         cfg.Cache.MaxSize,
-			MaxEntrySize:    cfg.Cache.MaxEntrySize,
-			SyncFillMax:     cfg.Cache.SyncFillMax,
-			MinAccesses:     cfg.Cache.MinAccesses,
-			AccessWindow:    cfg.Cache.AccessWindow.String(),
-			Shards:          cfg.Cache.Shards,
-			WindowRatio:     cfg.Cache.WindowRatio,
-			ProtectedRatio:  cfg.Cache.ProtectedRatio,
-			SketchWidthBits: cfg.Cache.SketchWidthBits,
-			SketchAgingAdds: cfg.Cache.SketchAgingAdds,
-			AdmissionWeight: string(cfg.Cache.AdmissionWeight),
-			RevalidateTTL:   cfg.Cache.RevalidateTTL.String(),
+			MaxSize:          cfg.Cache.MaxSize,
+			MaxEntrySize:     cfg.Cache.MaxEntrySize,
+			MaxReservedRatio: cfg.Cache.MaxReservedRatio,
+			SyncFillMax:      cfg.Cache.SyncFillMax,
+			MinAccesses:      cfg.Cache.MinAccesses,
+			AccessWindow:     cfg.Cache.AccessWindow.String(),
+			Shards:           cfg.Cache.Shards,
+			WindowRatio:      cfg.Cache.WindowRatio,
+			ProtectedRatio:   cfg.Cache.ProtectedRatio,
+			SketchWidthBits:  cfg.Cache.SketchWidthBits,
+			SketchAgingAdds:  cfg.Cache.SketchAgingAdds,
+			AdmissionWeight:  string(cfg.Cache.AdmissionWeight),
+			RevalidateTTL:    cfg.Cache.RevalidateTTL.String(),
 
 			ReconcileInterval: cfg.Cache.ReconcileInterval.String(),
 			IntegrityCheck:    cfg.Cache.IntegrityCheck,

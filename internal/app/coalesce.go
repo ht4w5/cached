@@ -210,13 +210,19 @@ func (f *cancelableFile) Read(p []byte) (int, error) {
 // `cache: always` fill routes through forced admission, which waives
 // the retention admission test — and if the hard cap refuses it
 // (ErrCapRefused, never overridable), counts the warn and reports the
-// fill as not stored so the caller falls back to streaming.
+// fill as not stored so the caller falls back to streaming. A
+// reservation-budget refusal (ErrReservationRefused) also falls back
+// to streaming, but is not a hard-cap refusal: its own aggregate
+// counter is incremented by the cache and no always-cap refusal is
+// recorded.
 func (s *FileServer) fillEntry(name string, f domain.File, plan fillPlan) (*domain.Entry, bool, error) {
 	if !plan.admitForced {
 		return s.cache.Fill(name, f)
 	}
 	entry, stored, err := s.cache.FillAlways(name, f)
 	switch {
+	case errors.Is(err, domain.ErrReservationRefused):
+		return nil, false, nil // reservation budget reached: stream (BYPASS)
 	case errors.Is(err, domain.ErrCapRefused):
 		s.cache.RecordRuleDecision(domain.RuleAlwaysCapRefusal)
 		return nil, false, nil // the cap is never overridable: stream (BYPASS)

@@ -80,15 +80,16 @@ func newAdminFixtureWithClock(t *testing.T, cfgYAML string, now func() time.Time
 	src := &countingSource{FileSource: origin}
 
 	cache, err := memorycache.New(memorycache.Options{
-		Cap:             cfg.Cache.MaxSize,
-		Shards:          cfg.Cache.Shards,
-		MinAccesses:     cfg.Cache.MinAccesses,
-		AccessWindow:    cfg.Cache.AccessWindow,
-		WindowRatio:     cfg.Cache.WindowRatio,
-		ProtectedRatio:  cfg.Cache.ProtectedRatio,
-		SketchWidthBits: cfg.Cache.SketchWidthBits,
-		AdmissionWeight: cfg.Cache.AdmissionWeight,
-		Now:             now,
+		Cap:              cfg.Cache.MaxSize,
+		Shards:           cfg.Cache.Shards,
+		MaxReservedRatio: cfg.Cache.MaxReservedRatio,
+		MinAccesses:      cfg.Cache.MinAccesses,
+		AccessWindow:     cfg.Cache.AccessWindow,
+		WindowRatio:      cfg.Cache.WindowRatio,
+		ProtectedRatio:   cfg.Cache.ProtectedRatio,
+		SketchWidthBits:  cfg.Cache.SketchWidthBits,
+		AdmissionWeight:  cfg.Cache.AdmissionWeight,
+		Now:              now,
 	})
 	if err != nil {
 		t.Fatalf("memorycache.New: %v", err)
@@ -483,6 +484,8 @@ rules:
 			AlwaysCapRefusal int64 `json:"always_cap_refusal"`
 		} `json:"rule_decisions"`
 
+		ReservationRefused int64 `json:"reservation_refused"`
+
 		Latency map[string]struct {
 			Count      int64   `json:"count"`
 			AvgSeconds float64 `json:"avg_seconds"`
@@ -526,6 +529,9 @@ rules:
 	}
 	if stats.RuleDecisions.ForcedAdmission != 0 || stats.RuleDecisions.ForcedFill != 0 || stats.RuleDecisions.AlwaysCapRefusal != 0 {
 		t.Errorf("rule decisions = %+v, want the other three zero", stats.RuleDecisions)
+	}
+	if stats.ReservationRefused != 0 {
+		t.Errorf("reservation_refused = %d, want 0 (no budget refusals)", stats.ReservationRefused)
 	}
 
 	// The latency summary: one observation per decision, all four
@@ -579,12 +585,13 @@ rules:
 		`cached_rule_decisions_total{kind="forced_admission"}`:   0,
 		`cached_rule_decisions_total{kind="forced_fill"}`:        0,
 		`cached_rule_decisions_total{kind="always_cap_refusal"}`: 0,
-		`cached_entries`:                  1,
-		`cached_accounted_bytes`:          float64(accountedFor("file.txt", 500)),
-		`cached_reserved_bytes`:           0,
-		`cached_reconcile_drift_total`:    0, // ticket 10's sweeps, pre-registered at zero
-		`cached_integrity_failures_total`: 0,
-		buildInfo:                         1,
+		`cached_reservation_refused_total`:                       0,
+		`cached_entries`:                                         1,
+		`cached_accounted_bytes`:                                 float64(accountedFor("file.txt", 500)),
+		`cached_reserved_bytes`:                                  0,
+		`cached_reconcile_drift_total`:                           0, // ticket 10's sweeps, pre-registered at zero
+		`cached_integrity_failures_total`:                        0,
+		buildInfo:                                                1,
 	} {
 		if got, ok := m[name]; !ok || got != want {
 			t.Errorf("%s = %v (present %v), want %v", name, got, ok, want)

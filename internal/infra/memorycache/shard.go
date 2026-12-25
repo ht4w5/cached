@@ -9,6 +9,19 @@ import (
 	"github.com/ht4w5/cached/internal/domain"
 )
 
+// reserveResult reports why a reservation succeeded or was refused.
+type reserveResult uint8
+
+const (
+	reserveOK reserveResult = iota
+	// reserveHardCapRefused: the entry is larger than the shard's whole
+	// quota or cannot fit even after evicting every victim.
+	reserveHardCapRefused
+	// reserveBudgetRefused: the optional reservation-budget safety net
+	// refused before any eviction; committed entries were untouched.
+	reserveBudgetRefused
+)
+
 // shard is one fixed partition of the cache: its own lock, its own
 // retention policy, and its own byte quota (GLOSSARY: Shard). There is
 // no cross-shard eviction machinery — path-hash skew can strand at most
@@ -28,44 +41,54 @@ type shard struct {
 	// when it is on. Fixed at construction, read-only afterwards.
 	integrity bool
 
+	// reserveBudget bounds in-flight reserved bytes for this shard when
+	// the reservation safety net is enabled; a negative value disables
+	// it (the default ratio 0). Fixed at construction, read-only.
+	reserveBudget int64
+
 	evictions atomic.Int64
 }
 
-func newShard(quota int64, policy domain.Policy, integrity bool, gate *accessGate) *shard {
+func newShard(quota int64, policy domain.Policy, integrity bool, gate *accessGate, reserveBudget int64) *shard {
 	return &shard{
-		entries:   make(map[string]*domain.Entry),
-		policy:    policy,
-		acc:       account{quota: quota},
-		gate:      gate,
-		integrity: integrity,
+		entries:       make(map[string]*domain.Entry),
+		policy:        policy,
+		acc:           account{quota: quota},
+		gate:          gate,
+		integrity:     integrity,
+		reserveBudget: reserveBudget,
 	}
 }
 
 // reserve holds need bytes against the shard quota, evicting from the
-// retention order just enough to make room. False means the entry
-// cannot fit — it is larger than the shard's whole quota, or concurrent
-// reservations hold the rest — and the caller must not cache it.
-func (s *shard) reserve(need int64) bool {
+// retention order just enough to make room. A refusal reports whether
+// the shard's whole quota (hard cap) or the optional in-flight
+// reservation budget bound. The budget is checked before eviction so a
+// reservation storm cannot displace committed entries.
+func (s *shard) reserve(need int64) reserveResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// An entry larger than the shard's whole quota can never fit;
 	// evicting to discover that would throw away hot data for nothing.
 	if need > s.acc.quota {
-		return false
+		return reserveHardCapRefused
+	}
+	if s.reserveBudget >= 0 && s.acc.reserved.Load()+need > s.reserveBudget {
+		return reserveBudgetRefused
 	}
 	if s.acc.total()+need <= s.acc.quota {
 		s.acc.reserved.Add(need)
-		return true
+		return reserveOK
 	}
 	for s.acc.total()+need > s.acc.quota {
 		victim := s.policy.Victim()
 		if victim == nil {
-			return false // nothing left to evict and it still does not fit
+			return reserveHardCapRefused // nothing left to evict and it still does not fit
 		}
 		s.evict(victim)
 	}
 	s.acc.reserved.Add(need)
-	return true
+	return reserveOK
 }
 
 // evict removes one stored entry and counts it as a pressure eviction.

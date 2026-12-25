@@ -11,6 +11,7 @@ package memorycache
 import (
 	"fmt"
 	"io"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,15 @@ type Options struct {
 	MinAccesses  int
 	AccessWindow time.Duration
 	Now          func() time.Time
+
+	// MaxReservedRatio caps each shard's in-flight reservations as a
+	// fraction of its quota (floor(quota * ratio)); zero disables the
+	// safety net (default behavior). Otherwise it must be strictly
+	// between 0 and 1 (NaN/Inf/negative/out of range fail New with an
+	// error naming max_reserved_ratio). A fill whose reservation would
+	// exceed the budget is refused before any committed entry is
+	// evicted; committed entries keep serving hits.
+	MaxReservedRatio float64
 }
 
 // Cache is a sharded, hard-capped domain.Cache.
@@ -89,6 +99,10 @@ type Cache struct {
 	// Fixed-window minimum-access gate: BYPASS responses withheld
 	// below threshold.
 	admissionGated atomic.Int64
+
+	// Reservation-budget refusals: fills refused before any eviction
+	// because the per-shard in-flight reservation budget was reached.
+	reservationRefusals atomic.Int64
 
 	// Sweep findings (ticket 10), one per drifted shard the reconcile
 	// sweep reports and one per corrupted entry the integrity sweep
@@ -125,10 +139,28 @@ func New(opts Options) (*Cache, error) {
 	}
 	c := &Cache{shards: make([]*shard, opts.Shards), integrity: opts.IntegrityCheck}
 	quota := opts.Cap / int64(opts.Shards)
+	budget, err := resolveReservationBudget(opts.MaxReservedRatio, quota)
+	if err != nil {
+		return nil, err
+	}
 	for i := range c.shards {
-		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro), opts.IntegrityCheck, gate.newGate())
+		c.shards[i] = newShard(quota, newWTinyLFU(quota, ro), opts.IntegrityCheck, gate.newGate(), budget)
 	}
 	return c, nil
+}
+
+// resolveReservationBudget validates max_reserved_ratio and resolves the
+// per-shard in-flight reservation budget. A negative sentinel means the
+// safety net is disabled (ratio 0); a positive ratio floors quota*ratio
+// and may legitimately resolve to 0 (all fills refused by budget).
+func resolveReservationBudget(ratio float64, quota int64) (int64, error) {
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 || ratio >= 1 {
+		return 0, fmt.Errorf("cache.max_reserved_ratio must be 0 (disabled) or between 0 and 1 exclusive (got %g)", ratio)
+	}
+	if ratio == 0 {
+		return -1, nil
+	}
+	return int64(float64(quota) * ratio), nil
 }
 
 // Lookup returns the entry stored under key and records the access
@@ -192,11 +224,17 @@ func (c *Cache) fill(key string, f domain.File, force bool) (*domain.Entry, bool
 	if !admitted && !force {
 		return nil, false, nil // retention policy rejected the candidate
 	}
-	if !s.reserve(need) {
+	if res := s.reserve(need); res != reserveOK {
+		if res == reserveBudgetRefused {
+			c.reservationRefusals.Add(1)
+		}
 		if force {
+			if res == reserveBudgetRefused {
+				return nil, false, fmt.Errorf("%w: forced fill of %s needs %d accounted bytes against the reservation budget", domain.ErrReservationRefused, key, need)
+			}
 			return nil, false, fmt.Errorf("%w: forced fill of %s needs %d accounted bytes", domain.ErrCapRefused, key, need)
 		}
-		return nil, false, nil // cannot fit under the cap: not cached
+		return nil, false, nil // cannot fit under the cap or budget: not cached
 	}
 
 	// The read is bounded by the reservation: even a file that grows
@@ -313,7 +351,8 @@ func (c *Cache) Stats() domain.Stats {
 		RuleForcedFills:       c.ruleForcedFills.Load(),
 		RuleAlwaysCapRefusals: c.ruleCapRefusals.Load(),
 
-		AdmissionGated: c.admissionGated.Load(),
+		AdmissionGated:      c.admissionGated.Load(),
+		ReservationRefusals: c.reservationRefusals.Load(),
 
 		ReconcileDrifts:   c.reconcileDrifts.Load(),
 		IntegrityFailures: c.integrityFailures.Load(),

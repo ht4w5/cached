@@ -66,6 +66,12 @@ const (
 	// DefaultCacheMinAccesses is the fixed-window minimum-access gate
 	// default: 0 disables it (0 or 1 disabled, 2..15 enabled).
 	DefaultCacheMinAccesses = memorycache.DefaultMinAccesses
+	// DefaultCacheMaxReservedRatio is the reservation-budget safety net
+	// default: 0 disables it, preserving the historical behavior where
+	// in-flight fills can reserve the whole shard quota and evict
+	// committed entries. A value in (0, 1) caps each shard's in-flight
+	// reservations at floor(quota * ratio).
+	DefaultCacheMaxReservedRatio = 0.0
 	// DefaultCacheAccessWindow is the gate's tumbling-window length
 	// default; windows align to multiples since the Unix epoch.
 	DefaultCacheAccessWindow time.Duration = memorycache.DefaultAccessWindow
@@ -215,6 +221,12 @@ type Cache struct {
 	// synchronously (the request waits, then serves from RAM); larger
 	// misses stream immediately while a background loader fills.
 	SyncFillMax int64
+
+	// MaxReservedRatio caps each shard's in-flight reservations at
+	// floor(shard quota * MaxReservedRatio). Zero (the default)
+	// disables the safety net; a value in (0, 1) refuses reservations
+	// that would exceed the budget before evicting committed entries.
+	MaxReservedRatio float64
 
 	// MinAccesses is the fixed-window minimum-access gate threshold:
 	// 0 or 1 disables it (first access may fill); 2..15 requires that
@@ -431,6 +443,10 @@ type cacheFile struct {
 	MinAccesses  scalar `yaml:"min_accesses"`
 	AccessWindow scalar `yaml:"access_window"`
 
+	// Reservation-budget safety net: per-shard in-flight reservation
+	// fraction of quota (0 disables).
+	MaxReservedRatio scalar `yaml:"max_reserved_ratio"`
+
 	// Retention (ticket 04).
 	WindowRatio     scalar `yaml:"window_ratio"`
 	ProtectedRatio  scalar `yaml:"protected_ratio"`
@@ -582,12 +598,13 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	// the shard count, the retention knobs (ADR-0001), and the freshness
 	// window. Defaults sit under the file; --cache-size wins over both.
 	cfg.Cache = Cache{
-		MaxSize:      DefaultCacheMaxSize,
-		MaxEntrySize: DefaultCacheMaxEntrySize,
-		SyncFillMax:  DefaultCacheSyncFillMax,
-		MinAccesses:  DefaultCacheMinAccesses,
-		AccessWindow: DefaultCacheAccessWindow,
-		Shards:       DefaultCacheShards,
+		MaxSize:          DefaultCacheMaxSize,
+		MaxEntrySize:     DefaultCacheMaxEntrySize,
+		MaxReservedRatio: DefaultCacheMaxReservedRatio,
+		SyncFillMax:      DefaultCacheSyncFillMax,
+		MinAccesses:      DefaultCacheMinAccesses,
+		AccessWindow:     DefaultCacheAccessWindow,
+		Shards:           DefaultCacheShards,
 
 		WindowRatio:     memorycache.DefaultWindowRatio,
 		ProtectedRatio:  memorycache.DefaultProtectedRatio,
@@ -613,6 +630,17 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 			return nil, err
 		}
 		cfg.Cache.MaxEntrySize = n
+	}
+	if file.Cache.MaxReservedRatio != "" {
+		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.MaxReservedRatio)), 64)
+		if err != nil || math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r >= 1 {
+			return nil, fmt.Errorf("cache.max_reserved_ratio: invalid ratio %q (want 0 (disabled) or 0 < ratio < 1)",
+				string(file.Cache.MaxReservedRatio))
+		}
+		if r == 0 {
+			r = 0 // normalize negative zero to disabled zero
+		}
+		cfg.Cache.MaxReservedRatio = r
 	}
 	if file.Cache.SyncFillMax != "" {
 		n, err := parseCacheSize("cache.sync_fill_max", string(file.Cache.SyncFillMax))
@@ -742,16 +770,29 @@ func EffectiveMaxEntryBytes(maxSize int64, shards int) int64 {
 // intended effect. max_entry_size above a shard's whole budget is the
 // shard/max-entry coupling: the reserve-before-read check refuses the
 // entry even though the admission cutoff allows it, so it streams
-// (BYPASS) without being cached.
+// (BYPASS) without being cached. An enabled reservation-budget safety
+// net whose per-shard budget is below max_entry_size + entry overhead
+// refuses such fills before eviction for the same observable outcome;
+// both warnings are emitted independently because their fixes differ.
 func cacheCouplingWarnings(c Cache) []string {
-	limit := EffectiveMaxEntryBytes(c.MaxSize, c.Shards)
-	if c.MaxEntrySize <= limit {
-		return nil
-	}
+	var warnings []string
 	quota := c.MaxSize / int64(c.Shards)
-	return []string{fmt.Sprintf(
-		"cache.max_entry_size (%d bytes) exceeds the effective per-shard object limit (%d bytes = cache.max_size/cache.shards quota %d bytes - %d bytes entry overhead, before key bytes): objects larger than that cannot fit a shard and stream (BYPASS) even when max_entry_size allows them; raise cache.max_size, lower cache.shards, or lower cache.max_entry_size",
-		c.MaxEntrySize, limit, quota, domain.EntryOverhead)}
+	limit := EffectiveMaxEntryBytes(c.MaxSize, c.Shards)
+	if c.MaxEntrySize > limit {
+		warnings = append(warnings, fmt.Sprintf(
+			"cache.max_entry_size (%d bytes) exceeds the effective per-shard object limit (%d bytes = cache.max_size/cache.shards quota %d bytes - %d bytes entry overhead, before key bytes): objects larger than that cannot fit a shard and stream (BYPASS) even when max_entry_size allows them; raise cache.max_size, lower cache.shards, or lower cache.max_entry_size",
+			c.MaxEntrySize, limit, quota, domain.EntryOverhead))
+	}
+	if c.MaxReservedRatio > 0 {
+		budget := int64(float64(quota) * c.MaxReservedRatio)
+		threshold := c.MaxEntrySize + domain.EntryOverhead
+		if budget < threshold {
+			warnings = append(warnings, fmt.Sprintf(
+				"cache.max_reserved_ratio (%g) gives a per-shard reservation budget of %d bytes (floor(cache.max_size/cache.shards quota %d * %g)), below cache.max_entry_size plus entry overhead (%d bytes = %d + %d, before key bytes): fills needing more than the budget are refused (BYPASS) before evicting even when max_entry_size allows them; raise cache.max_reserved_ratio (the budget should cover max_entry_size + entry overhead + key bytes), raise cache.max_size, lower cache.shards, or lower cache.max_entry_size",
+				c.MaxReservedRatio, budget, quota, c.MaxReservedRatio, threshold, c.MaxEntrySize, domain.EntryOverhead))
+		}
+	}
+	return warnings
 }
 
 // resolveRules types and validates the YAML rules (ticket 07) into

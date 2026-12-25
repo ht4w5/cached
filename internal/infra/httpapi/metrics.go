@@ -95,15 +95,16 @@ type Metrics struct {
 	// Scrape-time (refresh): counters Set from the snapshot — the
 	// exposition type stays counter while the values stay the cache's
 	// own atomics.
-	responses       map[domain.Decision]*metrics.Counter
-	bytesCache      *metrics.Counter
-	bytesDisk       *metrics.Counter
-	evictions       *metrics.Counter
-	fills           map[domain.FillMode]*metrics.Counter
-	ruleDecision    map[domain.RuleDecisionKind]*metrics.Counter
-	reconcileDrift  *metrics.Counter // ticket 10: shards found drifted
-	integrityFailed *metrics.Counter // ticket 10: corrupted entries evicted
-	admissionGated  *metrics.Counter // fixed-window minimum-access gate bypasses
+	responses          map[domain.Decision]*metrics.Counter
+	bytesCache         *metrics.Counter
+	bytesDisk          *metrics.Counter
+	evictions          *metrics.Counter
+	fills              map[domain.FillMode]*metrics.Counter
+	ruleDecision       map[domain.RuleDecisionKind]*metrics.Counter
+	reconcileDrift     *metrics.Counter // ticket 10: shards found drifted
+	integrityFailed    *metrics.Counter // ticket 10: corrupted entries evicted
+	admissionGated     *metrics.Counter // fixed-window minimum-access gate bypasses
+	reservationRefused *metrics.Counter // reservation-budget safety-net refusals
 
 	// snap is the snapshot the scrape-time gauges read.
 	snap atomic.Pointer[metricSnapshot]
@@ -170,6 +171,10 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 
 	// Fixed-window minimum-access gate: below-threshold BYPASS responses.
 	m.admissionGated = m.set.NewCounter("cached_admission_gated_total")
+
+	// Reservation-budget safety net: fills refused before evicting any
+	// committed entry because a shard's in-flight budget was reached.
+	m.reservationRefused = m.set.NewCounter("cached_reservation_refused_total")
 
 	// Ticket 10's sweep metrics (accounting drift, opt-in integrity
 	// failures), pre-registered at zero since ticket 09 so scrapes
@@ -247,6 +252,10 @@ func (m *Metrics) refresh() {
 
 	// Fixed-window minimum-access gate bypasses, from the same snapshot.
 	m.admissionGated.Set(uint64(st.AdmissionGated))
+
+	// Reservation-budget refusals, from the same snapshot so /metrics
+	// never drifts from /api/stats.
+	m.reservationRefused.Set(uint64(st.ReservationRefusals))
 
 	// The sweeps' findings, from the same snapshot as everything
 	// else — the cache's atomics stay the single source of truth.

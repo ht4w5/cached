@@ -135,6 +135,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cache, err := memorycache.New(memorycache.Options{
 		Cap:    cfg.Cache.MaxSize, // hard cap: never overridable
 		Shards: cfg.Cache.Shards,
+		// Reservation-budget safety net: default disabled.
+		MaxReservedRatio: cfg.Cache.MaxReservedRatio,
 		// Fixed-window minimum-access admission gate: default disabled.
 		MinAccesses:  cfg.Cache.MinAccesses,
 		AccessWindow: cfg.Cache.AccessWindow,

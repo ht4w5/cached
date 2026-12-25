@@ -82,6 +82,22 @@ cache:
                                 # streams (BYPASS) even below this cutoff. Startup and
                                 # --check-config warn when max_entry_size exceeds that
                                 # per-shard budget.
+  max_reserved_ratio: 0         # optional per-shard in-flight reservation-budget safety
+                                # net: each shard may hold at most floor(shard quota *
+                                # max_reserved_ratio) bytes of reservations, where shard
+                                # quota = max_size/shards. When a new fill's reservation
+                                # would exceed the budget it is refused BEFORE any committed
+                                # entry is evicted; the request streams (BYPASS) and
+                                # committed entries keep serving HITs. Default 0 disables
+                                # the safety net (current behavior); valid values are 0 or
+                                # 0 < ratio < 1. Example: 64GiB/8 shards = 8GiB quota,
+                                # ratio 0.25 -> 2GiB/shard (16GiB cache-wide). Choose a
+                                # ratio whose per-shard budget is at least
+                                # max_entry_size + 256B entry overhead + key bytes (e.g.
+                                # 0.25 in production); a positive ratio whose floored
+                                # budget is 0 refuses all fills. Startup and
+                                # --check-config warn when the budget is below
+                                # max_entry_size + entry overhead.
   sync_fill_max: 4MiB           # fill-mode cutoff: misses at or below it fill while the
                                 # request waits (MISS from RAM); larger misses stream
                                 # immediately (BYPASS) while one background loader
