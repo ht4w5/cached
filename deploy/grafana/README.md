@@ -14,6 +14,7 @@ Panels cover:
 - latency percentiles and distribution (`cached_request_duration_seconds_*`)
 - cache vs disk byte rates (`cached_bytes_served_total{source}`)
 - fills by mode (`cached_fills_total{mode}`) and rule decisions (`kind`)
+- reservation-budget refusal rate and total (`cached_reservation_refused_total`)
 - entries, evictions, accounted vs reserved memory
 - per-shard accounted/reserved bytes (`shard`) for skew inspection
 - reconcile drift and integrity failures (`cached_reconcile_drift_total`,
