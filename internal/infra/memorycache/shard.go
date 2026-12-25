@@ -42,14 +42,28 @@ type shard struct {
 	integrity bool
 
 	// reserveBudget bounds in-flight reserved bytes for this shard when
-	// the reservation safety net is enabled; a negative value disables
-	// it (the default ratio 0). Fixed at construction, read-only.
-	reserveBudget int64
+	// the reservation safety net is enabled. Fixed at construction,
+	// read-only afterwards.
+	reserveBudget reservationBudget
 
 	evictions atomic.Int64
 }
 
-func newShard(quota int64, policy domain.Policy, integrity bool, gate *accessGate, reserveBudget int64) *shard {
+// reservationBudget is a shard's optional in-flight reservation cap.
+// enabled false preserves the disabled default without a magic value.
+type reservationBudget struct {
+	enabled bool
+	bytes   int64
+}
+
+// wouldExceed reports whether adding need to the shard's current
+// reservations would exceed an enabled budget. The comparison is
+// strict: reserved+need must be <= budget to allow the reservation.
+func (b reservationBudget) wouldExceed(reserved, need int64) bool {
+	return b.enabled && reserved+need > b.bytes
+}
+
+func newShard(quota int64, policy domain.Policy, integrity bool, gate *accessGate, reserveBudget reservationBudget) *shard {
 	return &shard{
 		entries:       make(map[string]*domain.Entry),
 		policy:        policy,
@@ -73,7 +87,7 @@ func (s *shard) reserve(need int64) reserveResult {
 	if need > s.acc.quota {
 		return reserveHardCapRefused
 	}
-	if s.reserveBudget >= 0 && s.acc.reserved.Load()+need > s.reserveBudget {
+	if s.reserveBudget.wouldExceed(s.acc.reserved.Load(), need) {
 		return reserveBudgetRefused
 	}
 	if s.acc.total()+need <= s.acc.quota {

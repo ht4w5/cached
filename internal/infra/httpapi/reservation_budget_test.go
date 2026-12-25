@@ -1,14 +1,11 @@
 package httpapi
 
 import (
-	"bytes"
-	"io"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/ht4w5/cached/internal/domain"
-	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/testutil"
 )
 
 // budgetConfig is a one-shard 1MiB cache with a 0.1 reservation budget:
@@ -30,74 +27,22 @@ func budgetHoldNeed() int64 {
 	return accountedFor(budgetHoldKey, budgetHoldSize)
 }
 
-// budgetBlockingFile holds a fill's reservation in Read until release.
-type budgetBlockingFile struct {
-	content []byte
-	size    int64
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func newBudgetBlockingFile(n int) *budgetBlockingFile {
-	return &budgetBlockingFile{
-		content: bytes.Repeat([]byte("h"), n),
-		size:    int64(n),
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-}
-
-func (f *budgetBlockingFile) Stat() (domain.FileStat, error) {
-	return domain.FileStat{Size: f.size, ModTime: time.Unix(1_700_000_000, 0).UTC()}, nil
-}
-
-func (f *budgetBlockingFile) Read(p []byte) (int, error) {
-	f.once.Do(func() { close(f.started) })
-	<-f.release
-	if len(f.content) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, f.content)
-	f.content = f.content[n:]
-	return n, nil
-}
-
-func (f *budgetBlockingFile) Seek(int64, int) (int64, error) { return 0, nil }
-func (f *budgetBlockingFile) Close() error                   { return nil }
-
-type budgetHold struct {
-	file   *budgetBlockingFile
-	done   chan struct{}
-	stored bool
-	err    error
-}
-
-func startBudgetHold(t *testing.T, c *memorycache.Cache, key string, size int) *budgetHold {
+func startBudgetHold(t *testing.T, f *adminFixture) *testutil.HeldFill {
 	t.Helper()
-	h := &budgetHold{file: newBudgetBlockingFile(size), done: make(chan struct{})}
-	go func() {
-		_, h.stored, h.err = c.Fill(key, h.file)
-		close(h.done)
-	}()
-	select {
-	case <-h.file.started:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("held fill %q never reached its read", key)
+	h := testutil.StartHeldFill(f.cache, budgetHoldKey, budgetHoldSize)
+	if !h.WaitStarted(2 * time.Second) {
+		t.Fatal("held fill never reached its read")
 	}
 	return h
 }
 
-func (h *budgetHold) release(t *testing.T) {
+func releaseBudgetHold(t *testing.T, h *testutil.HeldFill) {
 	t.Helper()
-	close(h.file.release)
-	select {
-	case <-h.done:
-	case <-time.After(2 * time.Second):
+	if !h.Release(2 * time.Second) {
 		t.Fatal("held fill did not complete after release")
 	}
-	if !h.stored || h.err != nil {
-		t.Fatalf("held fill after release: stored=%v err=%v, want stored", h.stored, h.err)
+	if !h.Stored || h.Err != nil {
+		t.Fatalf("held fill after release: stored=%v err=%v, want stored", h.Stored, h.Err)
 	}
 }
 
@@ -111,7 +56,7 @@ func TestReservationBudgetPreservesHotEntryAndRefusesFills(t *testing.T) {
 	}
 	hotAccounted := accountedFor("file.txt", fileSize)
 
-	hold := startBudgetHold(t, f.cache, budgetHoldKey, budgetHoldSize)
+	hold := startBudgetHold(t, f)
 	holdNeed := budgetHoldNeed()
 	if st := f.cache.Stats(); st.ReservedBytes != holdNeed {
 		t.Fatalf("reserved bytes = %d, want held %d", st.ReservedBytes, holdNeed)
@@ -186,7 +131,7 @@ func TestReservationBudgetPreservesHotEntryAndRefusesFills(t *testing.T) {
 	}
 
 	// Releasing the in-flight reservation restores budget for new fills.
-	hold.release(t)
+	releaseBudgetHold(t, hold)
 	if st := f.cache.Stats(); st.ReservedBytes != 0 {
 		t.Errorf("reserved bytes = %d after release, want 0", st.ReservedBytes)
 	}
@@ -206,7 +151,7 @@ func TestReservationBudgetRefusesAsyncAndListingFills(t *testing.T) {
 		t.Fatalf("seed /file.txt: status %q len %d, want MISS", got, len(body))
 	}
 	hotAccounted := accountedFor("file.txt", fileSize)
-	hold := startBudgetHold(t, f.cache, budgetHoldKey, budgetHoldSize)
+	hold := startBudgetHold(t, f)
 	holdNeed := budgetHoldNeed()
 
 	// big.bin is above sync_fill_max: the request streams BYPASS and the
@@ -261,7 +206,7 @@ func TestReservationBudgetRefusesAsyncAndListingFills(t *testing.T) {
 	if _, ok := f.cache.Lookup(domain.ListingKey("sub")); ok {
 		t.Error("listing was stored despite exhausted budget")
 	}
-	hold.release(t)
+	releaseBudgetHold(t, hold)
 }
 
 func TestReservationBudgetFillAlwaysFallsBackToBypass(t *testing.T) {
@@ -270,7 +215,7 @@ rules:
   - match: { path_suffix: .bin }
     cache: always
 `)
-	hold := startBudgetHold(t, f.cache, budgetHoldKey, budgetHoldSize)
+	hold := startBudgetHold(t, f)
 	holdNeed := budgetHoldNeed()
 
 	resp, body := mainGet(t, f, "/file.bin")
@@ -300,7 +245,7 @@ rules:
 	if _, ok := f.cache.Lookup("file.bin"); ok {
 		t.Error("fill always stored file.bin despite budget refusal")
 	}
-	hold.release(t)
+	releaseBudgetHold(t, hold)
 }
 
 func TestAdminConfigIncludesMaxReservedRatio(t *testing.T) {

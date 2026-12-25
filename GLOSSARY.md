@@ -21,7 +21,7 @@ _Avoid_: "cold", "first"
 
 **BYPASS**:
 Streamed from origin without being cached for this request (size cutoff, `cache: never` rule,
-minimum-access gate, async fill in flight, or hard-cap refusal).
+minimum-access gate, in-flight async fill, hard-cap refusal, or reservation-budget refusal).
 _Avoid_: "skip", "passthrough", "stream"
 
 **STALE**:
@@ -67,6 +67,10 @@ _Avoid_: "counter table", "bloom filter"
 **Reservation**:
 Bytes held against the cap before a fill reads, so concurrent fills can never overshoot the cap.
 _Avoid_: "allocation", "claim"
+
+**Reservation budget**:
+The optional per-shard cap on in-flight `Reservation` bytes (`cache.max_reserved_ratio` × shard quota). A fill that would exceed it is refused before evicting any committed entry and streams `BYPASS`; disabled at ratio 0.
+_Avoid_: "quota" (that is the shard's whole byte cap), "reservation cap"
 
 **Listing**:
 A generated directory index (autoindex, html or json) stored as an entry and revalidated on the directory's mtime.

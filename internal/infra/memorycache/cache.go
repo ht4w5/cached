@@ -75,6 +75,36 @@ type Options struct {
 	MaxReservedRatio float64
 }
 
+const (
+	// DefaultMaxReservedRatio is the reservation-budget safety net
+	// default: 0 disables it, preserving historical behavior.
+	DefaultMaxReservedRatio = 0.0
+)
+
+// ShardQuota returns the per-shard byte quota cap/shards, or 0 for
+// invalid inputs. The cache and the config coupling warnings share this
+// integer division so their budget math stays aligned.
+func ShardQuota(capBytes int64, shards int) int64 {
+	if capBytes <= 0 || shards < 1 {
+		return 0
+	}
+	return capBytes / int64(shards)
+}
+
+// ValidMaxReservedRatio reports whether ratio is a valid
+// cache.max_reserved_ratio: 0 (disabled) or strictly 0 < ratio < 1.
+// NaN, Inf, negative, and >= 1 are invalid; non-numeric input is a
+// parse error handled by the config loader.
+func ValidMaxReservedRatio(ratio float64) bool {
+	return !math.IsNaN(ratio) && !math.IsInf(ratio, 0) && ratio >= 0 && ratio < 1
+}
+
+// ReservationBudget returns floor(quota * ratio), the per-shard
+// in-flight reservation budget. Callers validate ratio first.
+func ReservationBudget(quota int64, ratio float64) int64 {
+	return int64(float64(quota) * ratio)
+}
+
 // Cache is a sharded, hard-capped domain.Cache.
 type Cache struct {
 	shards []*shard
@@ -138,7 +168,7 @@ func New(opts Options) (*Cache, error) {
 		return nil, err
 	}
 	c := &Cache{shards: make([]*shard, opts.Shards), integrity: opts.IntegrityCheck}
-	quota := opts.Cap / int64(opts.Shards)
+	quota := ShardQuota(opts.Cap, opts.Shards)
 	budget, err := resolveReservationBudget(opts.MaxReservedRatio, quota)
 	if err != nil {
 		return nil, err
@@ -150,17 +180,17 @@ func New(opts Options) (*Cache, error) {
 }
 
 // resolveReservationBudget validates max_reserved_ratio and resolves the
-// per-shard in-flight reservation budget. A negative sentinel means the
-// safety net is disabled (ratio 0); a positive ratio floors quota*ratio
-// and may legitimately resolve to 0 (all fills refused by budget).
-func resolveReservationBudget(ratio float64, quota int64) (int64, error) {
-	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 || ratio >= 1 {
-		return 0, fmt.Errorf("cache.max_reserved_ratio must be 0 (disabled) or between 0 and 1 exclusive (got %g)", ratio)
+// per-shard in-flight reservation budget. Ratio 0 leaves the budget
+// disabled; a positive ratio floors quota*ratio and may legitimately
+// resolve to 0 (all fills refused by budget).
+func resolveReservationBudget(ratio float64, quota int64) (reservationBudget, error) {
+	if !ValidMaxReservedRatio(ratio) {
+		return reservationBudget{}, fmt.Errorf("cache.max_reserved_ratio must be 0 (disabled) or between 0 and 1 exclusive (got %g)", ratio)
 	}
 	if ratio == 0 {
-		return -1, nil
+		return reservationBudget{}, nil
 	}
-	return int64(float64(quota) * ratio), nil
+	return reservationBudget{enabled: true, bytes: ReservationBudget(quota, ratio)}, nil
 }
 
 // Lookup returns the entry stored under key and records the access
@@ -203,6 +233,8 @@ func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
 // still records the access — only the admission verdict is not
 // honored. The hard cap still binds (ADR-0002): a candidate that
 // cannot fit under it reports domain.ErrCapRefused and is not stored.
+// The optional reservation-budget safety net also binds: a candidate
+// it refuses reports domain.ErrReservationRefused and is not stored.
 func (c *Cache) FillAlways(key string, f domain.File) (*domain.Entry, bool, error) {
 	return c.fill(key, f, true)
 }
@@ -210,7 +242,10 @@ func (c *Cache) FillAlways(key string, f domain.File) (*domain.Entry, bool, erro
 // fill is the shared reserve-before-read pipeline. With force, the
 // admission verdict is waived but the access is still recorded, and a
 // reservation that cannot fit reports the cap refusal for the caller
-// to stream and warn (the cap is never overridable).
+// to stream and warn (the cap is never overridable). A reservation
+// refused by the optional reservation budget reports
+// domain.ErrReservationRefused when forced, and is a silent not-stored
+// result otherwise.
 func (c *Cache) fill(key string, f domain.File, force bool) (*domain.Entry, bool, error) {
 	st, err := f.Stat()
 	if err != nil {

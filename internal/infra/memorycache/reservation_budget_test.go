@@ -16,85 +16,31 @@ import (
 
 	"github.com/ht4w5/cached/internal/domain"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/testutil"
 )
-
-// blockingFile holds a fill's reservation after Stat until release is
-// closed, so tests can observe and exhaust a shard's reservation budget
-// deterministically.
-type blockingFile struct {
-	content []byte
-	size    int64
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func newBlockingFile(n int) *blockingFile {
-	return &blockingFile{
-		content: value(n),
-		size:    int64(n),
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-}
 
 func fileOfSize(n int) *fakeFile {
 	return &fakeFile{content: value(n), size: int64(n), errAt: -1, err: io.ErrClosedPipe}
 }
 
-func (f *blockingFile) Stat() (domain.FileStat, error) {
-	return domain.FileStat{Size: f.size, ModTime: modTime}, nil
-}
-
-func (f *blockingFile) Read(p []byte) (int, error) {
-	f.once.Do(func() { close(f.started) })
-	<-f.release
-	if len(f.content) == 0 {
-		return 0, io.EOF
-	}
-	n := copy(p, f.content)
-	f.content = f.content[n:]
-	return n, nil
-}
-
-func (f *blockingFile) Seek(offset int64, whence int) (int64, error) {
-	return offset, nil
-}
-
-func (f *blockingFile) Close() error { return nil }
-
-// heldReservation is one fill blocked mid-read, holding its reservation.
-type heldReservation struct {
-	file   *blockingFile
-	done   chan struct{}
-	stored bool
-	err    error
-}
-
 // startHeldReservation starts a normal Fill that reserves its bytes and
 // then blocks in Read until release.
-func startHeldReservation(t *testing.T, c *memorycache.Cache, key string, size int) *heldReservation {
+func startHeldReservation(t *testing.T, c *memorycache.Cache, key string, size int) *testutil.HeldFill {
 	t.Helper()
-	h := &heldReservation{file: newBlockingFile(size), done: make(chan struct{})}
-	go func() {
-		_, h.stored, h.err = c.Fill(key, h.file)
-		close(h.done)
-	}()
-	select {
-	case <-h.file.started:
-	case <-time.After(2 * time.Second):
+	h := testutil.StartHeldFill(c, key, size)
+	if !h.WaitStarted(2 * time.Second) {
 		t.Fatalf("held fill %q never reached its read (reservation not acquired)", key)
 	}
 	return h
 }
 
-func (h *heldReservation) release(t *testing.T) {
+func releaseHeldReservation(t *testing.T, h *testutil.HeldFill) {
 	t.Helper()
-	close(h.file.release)
-	select {
-	case <-h.done:
-	case <-time.After(2 * time.Second):
+	if !h.Release(2 * time.Second) {
 		t.Fatal("held fill did not complete after release")
+	}
+	if !h.Stored || h.Err != nil {
+		t.Fatalf("held fill: stored=%v err=%v, want stored", h.Stored, h.Err)
 	}
 }
 
@@ -125,10 +71,7 @@ func TestReservationBudgetDisabledPreservesEvictionBehavior(t *testing.T) {
 	if st.ReservationRefusals != 0 {
 		t.Errorf("reservation refusals = %d, want 0 with budget disabled", st.ReservationRefusals)
 	}
-	h.release(t)
-	if !h.stored || h.err != nil {
-		t.Fatalf("held fill: stored=%v err=%v, want stored", h.stored, h.err)
-	}
+	releaseHeldReservation(t, h)
 	if st := c.Stats(); st.ReservedBytes != 0 {
 		t.Errorf("reserved bytes = %d, want 0 after release", st.ReservedBytes)
 	}
@@ -184,10 +127,7 @@ func TestReservationBudgetRefusesBeforeEviction(t *testing.T) {
 	}
 
 	// Once the in-flight fill releases, the budget is available again.
-	h.release(t)
-	if !h.stored || h.err != nil {
-		t.Fatalf("held fill: stored=%v err=%v, want stored", h.stored, h.err)
-	}
+	releaseHeldReservation(t, h)
 	if st := c.Stats(); st.ReservedBytes != 0 {
 		t.Errorf("reserved bytes = %d after release, want 0", st.ReservedBytes)
 	}
@@ -320,7 +260,7 @@ func TestReservationBudgetAppliesPerShard(t *testing.T) {
 		t.Errorf("shard 1 usage = %+v, want accounted %d reserved 0",
 			usage[1], accountedBytes(kOther, 100))
 	}
-	h.release(t)
+	releaseHeldReservation(t, h)
 	if st := c.Stats(); st.ReservedBytes != 0 || st.Evictions != 0 {
 		t.Errorf("after release: reserved=%d evictions=%d, want 0/0", st.ReservedBytes, st.Evictions)
 	}
@@ -332,9 +272,9 @@ func TestConcurrentFillsRespectReservationBudgetAndHardCap(t *testing.T) {
 		shards   = 2
 		quota    = capBytes / shards
 		ratio    = 0.25
-		budget   = int64(float64(quota) * ratio) // 512
 		keys     = 200
 	)
+	budget := memorycache.ReservationBudget(quota, ratio) // 512
 	c, err := memorycache.New(memorycache.Options{
 		Cap: capBytes, Shards: shards, MaxReservedRatio: ratio,
 	})

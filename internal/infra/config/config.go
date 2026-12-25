@@ -71,7 +71,7 @@ const (
 	// in-flight fills can reserve the whole shard quota and evict
 	// committed entries. A value in (0, 1) caps each shard's in-flight
 	// reservations at floor(quota * ratio).
-	DefaultCacheMaxReservedRatio = 0.0
+	DefaultCacheMaxReservedRatio = memorycache.DefaultMaxReservedRatio
 	// DefaultCacheAccessWindow is the gate's tumbling-window length
 	// default; windows align to multiples since the Unix epoch.
 	DefaultCacheAccessWindow time.Duration = memorycache.DefaultAccessWindow
@@ -633,12 +633,12 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	}
 	if file.Cache.MaxReservedRatio != "" {
 		r, err := strconv.ParseFloat(strings.TrimSpace(string(file.Cache.MaxReservedRatio)), 64)
-		if err != nil || math.IsNaN(r) || math.IsInf(r, 0) || r < 0 || r >= 1 {
+		if err != nil || !memorycache.ValidMaxReservedRatio(r) {
 			return nil, fmt.Errorf("cache.max_reserved_ratio: invalid ratio %q (want 0 (disabled) or 0 < ratio < 1)",
 				string(file.Cache.MaxReservedRatio))
 		}
 		if r == 0 {
-			r = 0 // normalize negative zero to disabled zero
+			r = math.Abs(r) // normalize negative zero to disabled zero
 		}
 		cfg.Cache.MaxReservedRatio = r
 	}
@@ -756,10 +756,7 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 // (max_size/shards) minus the fixed domain.EntryOverhead. A real key's
 // path bytes reduce the budget further, so this is an upper bound.
 func EffectiveMaxEntryBytes(maxSize int64, shards int) int64 {
-	if shards < 1 || maxSize <= 0 {
-		return 0
-	}
-	limit := maxSize/int64(shards) - domain.EntryOverhead
+	limit := memorycache.ShardQuota(maxSize, shards) - domain.EntryOverhead
 	if limit < 0 {
 		return 0
 	}
@@ -776,7 +773,7 @@ func EffectiveMaxEntryBytes(maxSize int64, shards int) int64 {
 // both warnings are emitted independently because their fixes differ.
 func cacheCouplingWarnings(c Cache) []string {
 	var warnings []string
-	quota := c.MaxSize / int64(c.Shards)
+	quota := memorycache.ShardQuota(c.MaxSize, c.Shards)
 	limit := EffectiveMaxEntryBytes(c.MaxSize, c.Shards)
 	if c.MaxEntrySize > limit {
 		warnings = append(warnings, fmt.Sprintf(
@@ -784,7 +781,7 @@ func cacheCouplingWarnings(c Cache) []string {
 			c.MaxEntrySize, limit, quota, domain.EntryOverhead))
 	}
 	if c.MaxReservedRatio > 0 {
-		budget := int64(float64(quota) * c.MaxReservedRatio)
+		budget := memorycache.ReservationBudget(quota, c.MaxReservedRatio)
 		threshold := c.MaxEntrySize + domain.EntryOverhead
 		if budget < threshold {
 			warnings = append(warnings, fmt.Sprintf(
