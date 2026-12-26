@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ht4w5/cached/internal/domain"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 )
 
 // ErrNotFound reports a URL path that does not resolve to servable
@@ -95,6 +96,19 @@ type FileServer struct {
 	// fills, spawn dedup and lifecycle bookkeeping for background
 	// loaders.
 	fills coalescer
+
+	// readLimiter is the optional process-wide origin disk read rate
+	// limit shared by all byte-read paths; nil means unlimited.
+	readLimiter *ratelimit.Limiter
+}
+
+// FileServerOption configures optional serving-stack behavior.
+type FileServerOption func(*FileServer)
+
+// WithDiskReadLimiter sets the shared origin read limiter. A nil limiter
+// disables rate limiting (the default).
+func WithDiskReadLimiter(l *ratelimit.Limiter) FileServerOption {
+	return func(s *FileServer) { s.readLimiter = l }
 }
 
 // NewFileServer builds the use case over one origin, one cache, and
@@ -112,14 +126,14 @@ type FileServer struct {
 // stat; a positive window batches the stats (ticket 05); a rule's
 // `revalidate:` aspect overrides it per path. A nil RuleSet means no
 // rules: the global policy everywhere.
-func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration, rules domain.RuleSet) *FileServer {
+func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration, rules domain.RuleSet, opts ...FileServerOption) *FileServer {
 	if syncFillMax < 0 {
 		syncFillMax = 0 // every miss async; config validation keeps this unreachable
 	}
 	if rules == nil {
 		rules = domain.NoRules
 	}
-	return &FileServer{
+	s := &FileServer{
 		src:           src,
 		cache:         cache,
 		rules:         rules,
@@ -128,6 +142,12 @@ func NewFileServer(src domain.FileSource, cache domain.Cache, maxEntrySize, sync
 		revalidateTTL: revalidateTTL,
 		indexMode:     domain.IndexOff,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 // ServePath resolves the request URL path (which always begins with
@@ -171,7 +191,7 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 	// lookup, without a stat, and without a fill task.
 	if s.rules.Never(urlPath, domain.PathTypeFile) {
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
-		return s.streamOrigin(name, urlPath)
+		return s.streamOrigin(ctx, name, urlPath)
 	}
 
 	// Record this request's access once for the fixed-window gate before
@@ -181,15 +201,15 @@ func (s *FileServer) ServePath(ctx context.Context, urlPath string) (ServeFile, 
 	gateAllowed := s.cache.RecordAccess(name)
 
 	if entry, ok := s.cache.Lookup(name); ok {
-		return s.serveEntry(name, urlPath, entry)
+		return s.serveEntry(ctx, name, urlPath, entry)
 	}
-	return s.fill(name, urlPath, domain.DecisionMiss, gateAllowed)
+	return s.fill(ctx, name, urlPath, domain.DecisionMiss, gateAllowed)
 }
 
 // serveEntry answers one request that found name cached, under the
 // aspects its rule resolves (the entry size is in hand, so size-bound
 // rules decide without extra IO).
-func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (ServeFile, error) {
+func (s *FileServer) serveEntry(ctx context.Context, name, urlPath string, entry *domain.Entry) (ServeFile, error) {
 	aspects := s.rules.Match(urlPath, entry.Size, domain.PathTypeFile)
 	if aspects.Cache == domain.CacheNever {
 		// Unreachable while config is restart-only — a never path
@@ -198,7 +218,7 @@ func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (Serv
 		// path streams like every never decision.
 		s.cache.Evict(name)
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
-		return s.streamOrigin(name, urlPath)
+		return s.streamOrigin(ctx, name, urlPath)
 	}
 	fresh, err := s.revalidate(name, entry, aspects)
 	if err != nil {
@@ -221,7 +241,7 @@ func (s *FileServer) serveEntry(name, urlPath string, entry *domain.Entry) (Serv
 	// miss admission: the access was already recorded once at request
 	// entry and the path was already admitted, so the gate is waived.
 	s.cache.Evict(name)
-	return s.fill(name, urlPath, domain.DecisionStale, true)
+	return s.fill(ctx, name, urlPath, domain.DecisionStale, true)
 }
 
 // windowFresh reports whether the entry's last validation is still
@@ -312,7 +332,7 @@ func (s *FileServer) planFill(aspects domain.Aspects, size int64) fillPlan {
 // one background loader fills the entry (GLOSSARY: Fill, Loader). A
 // sync fill that was not stored or failed falls back to streaming, so
 // the client always gets origin bytes.
-func (s *FileServer) fill(name, urlPath string, decision domain.Decision, gateAllowed bool) (ServeFile, error) {
+func (s *FileServer) fill(ctx context.Context, name, urlPath string, decision domain.Decision, gateAllowed bool) (ServeFile, error) {
 	st, err := s.src.Stat(name)
 	if err != nil {
 		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
@@ -333,14 +353,14 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision, gateAl
 	// never store — the same pure BYPASS as the pre-stat fast path.
 	if aspects.Cache == domain.CacheNever {
 		s.cache.RecordRuleDecision(domain.RuleNeverBypass)
-		return s.streamOrigin(name, urlPath)
+		return s.streamOrigin(ctx, name, urlPath)
 	}
 
 	// The admission cutoff; a `cache: always` rule overrides it. The
 	// hard cap is NOT overridden here or anywhere: it binds inside the
 	// fill (reserve-before-read, ADR-0002).
 	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
-		return s.streamOrigin(name, urlPath)
+		return s.streamOrigin(ctx, name, urlPath)
 	}
 
 	// The fixed-window minimum-access gate: a below-threshold miss
@@ -350,16 +370,27 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision, gateAl
 	// `cache: never` decisions above already kept their existing paths.
 	if decision == domain.DecisionMiss && aspects.Cache != domain.CacheAlways && !gateAllowed {
 		s.cache.RecordAdmissionGated()
-		return s.streamOrigin(name, urlPath)
+		return s.streamOrigin(ctx, name, urlPath)
 	}
 
 	plan := s.planFill(aspects, st.Size)
 	switch plan.mode {
 	case domain.FillSync:
-		return s.fillSync(name, urlPath, decision, plan)
+		return s.fillSync(ctx, name, urlPath, decision, plan)
 	default:
-		return s.fillAsync(name, urlPath, plan)
+		return s.fillAsync(ctx, name, urlPath, plan)
 	}
+}
+
+// openOrigin opens an origin file and wraps it with the shared disk read
+// limiter using ctx for wait cancellation. With no limiter configured the
+// file is returned unwrapped (zero overhead, current fast path).
+func (s *FileServer) openOrigin(ctx context.Context, name string) (domain.File, error) {
+	f, err := s.src.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return ratelimit.Wrap(f, s.readLimiter, ctx), nil
 }
 
 // prefillCandidate is FileServer's current-policy decision for one
@@ -379,7 +410,7 @@ type prefillCandidate struct {
 // the admission cutoff bind once the stat size is known; `cache: always`
 // still overrides the cutoff but never the hard cap inside the cache).
 // Synthetic listing keys are skipped: listings regenerate lazily.
-func (s *FileServer) openPrefillCandidate(key string) prefillCandidate {
+func (s *FileServer) openPrefillCandidate(ctx context.Context, key string) prefillCandidate {
 	if domain.IsListingKey(key) {
 		return prefillCandidate{reason: "synthetic_listing_key"}
 	}
@@ -407,7 +438,7 @@ func (s *FileServer) openPrefillCandidate(key string) prefillCandidate {
 	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
 		return prefillCandidate{reason: "over_max_entry_size"}
 	}
-	f, err := s.src.Open(key)
+	f, err := s.openOrigin(ctx, key)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return prefillCandidate{reason: "origin_missing"}
@@ -424,8 +455,8 @@ func (s *FileServer) openPrefillCandidate(key string) prefillCandidate {
 // path): one fresh handle, stat'd from the handle itself so the served
 // metadata always describes the streamed bytes, and closed when the
 // response completes.
-func (s *FileServer) streamOrigin(name, urlPath string) (ServeFile, error) {
-	f, err := s.src.Open(name)
+func (s *FileServer) streamOrigin(ctx context.Context, name, urlPath string) (ServeFile, error) {
+	f, err := s.openOrigin(ctx, name)
 	if err != nil {
 		return ServeFile{}, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
 	}

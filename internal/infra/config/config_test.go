@@ -74,9 +74,9 @@ func wantDefaults() Config {
 			IntegrityCheck:    false,
 			IntegrityInterval: 10 * time.Minute,
 
-			EntryListPath:      DefaultCacheEntryListPath,
-			EntryListInterval:  DefaultCacheEntryListInterval,
-			PrefillBytesPerSec: DefaultCachePrefillBytesPerSec,
+			EntryListPath:          DefaultCacheEntryListPath,
+			EntryListInterval:      DefaultCacheEntryListInterval,
+			MaxDiskReadBytesPerSec: DefaultCacheMaxDiskReadBytesPerSec,
 		},
 	}
 }
@@ -1685,13 +1685,13 @@ func TestLoadMinAccessesAndAccessWindowValidation(t *testing.T) {
 	}
 }
 
-func TestLoadEntryListAndPrefillSettings(t *testing.T) {
+func TestLoadEntryListAndDiskReadSettings(t *testing.T) {
 	path := writeConfig(t, `
 cache:
   max_size: 40GiB
   entry_list_path: "  /var/lib/cached/entries.jsonl  "
   entry_list_interval: 30s
-  prefill_bytes_per_sec: 8MiB
+  max_disk_read_bytes_per_sec: 8MiB
 `)
 	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
 	if err != nil {
@@ -1703,22 +1703,39 @@ cache:
 	if got, want := cfg.Cache.EntryListInterval, 30*time.Second; got != want {
 		t.Errorf("entry_list_interval = %v, want %v", got, want)
 	}
-	if got, want := cfg.Cache.PrefillBytesPerSec, int64(8<<20); got != want {
-		t.Errorf("prefill_bytes_per_sec = %d, want %d", got, want)
+	if got, want := cfg.Cache.MaxDiskReadBytesPerSec, int64(8<<20); got != want {
+		t.Errorf("max_disk_read_bytes_per_sec = %d, want %d", got, want)
 	}
 	if len(cfg.Warnings) != 0 {
 		t.Errorf("warnings = %v, want none when entry_list_path is set", cfg.Warnings)
 	}
 }
 
-func TestLoadPrefillRateZeroDisablesPacing(t *testing.T) {
-	path := writeConfig(t, "cache:\n  prefill_bytes_per_sec: 0\n")
+func TestLoadMaxDiskReadRateZeroDisablesLimit(t *testing.T) {
+	path := writeConfig(t, "cache:\n  max_disk_read_bytes_per_sec: 0\n")
 	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Cache.PrefillBytesPerSec != 0 {
-		t.Errorf("prefill_bytes_per_sec = %d, want 0 (pacing disabled)", cfg.Cache.PrefillBytesPerSec)
+	if cfg.Cache.MaxDiskReadBytesPerSec != 0 {
+		t.Errorf("max_disk_read_bytes_per_sec = %d, want 0 (limit disabled)", cfg.Cache.MaxDiskReadBytesPerSec)
+	}
+}
+
+func TestLoadRetiredPrefillRateKeyRejected(t *testing.T) {
+	for _, body := range []string{
+		"cache:\n  prefill_bytes_per_sec: 64MiB\n",
+		"cache:\n  prefill_bytes_per_sec: 0\n",
+	} {
+		_, err := Load(writeConfig(t, body), CLI{Root: "/srv/mirror"})
+		if err == nil {
+			t.Fatal("Load succeeded, want retired-key error")
+		}
+		for _, want := range []string{"cache.prefill_bytes_per_sec", "cache.max_disk_read_bytes_per_sec"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error = %q, want mentioning %q", err, want)
+			}
+		}
 	}
 }
 
@@ -1753,8 +1770,8 @@ func TestLoadEntryListValidationErrors(t *testing.T) {
 	}{
 		{"negative interval", "cache:\n  entry_list_interval: -1s\n", "cache.entry_list_interval"},
 		{"garbage interval", "cache:\n  entry_list_interval: often\n", "cache.entry_list_interval"},
-		{"negative prefill rate", "cache:\n  prefill_bytes_per_sec: -1\n", "cache.prefill_bytes_per_sec"},
-		{"garbage prefill rate", "cache:\n  prefill_bytes_per_sec: fast\n", "cache.prefill_bytes_per_sec"},
+		{"negative max disk read rate", "cache:\n  max_disk_read_bytes_per_sec: -1\n", "cache.max_disk_read_bytes_per_sec"},
+		{"garbage max disk read rate", "cache:\n  max_disk_read_bytes_per_sec: fast\n", "cache.max_disk_read_bytes_per_sec"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := Load(writeConfig(t, tt.yaml), CLI{Root: "/srv/mirror"})

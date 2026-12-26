@@ -35,8 +35,8 @@ import (
 // the whole server; listings ride the same cache, rules, and
 // revalidation windows as files, with their rules matched as
 // path_type: dir.
-func NewFileServerWithAutoIndex(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration, rules domain.RuleSet, mode domain.IndexMode) *FileServer {
-	s := NewFileServer(src, cache, maxEntrySize, syncFillMax, revalidateTTL, rules)
+func NewFileServerWithAutoIndex(src domain.FileSource, cache domain.Cache, maxEntrySize, syncFillMax int64, revalidateTTL time.Duration, rules domain.RuleSet, mode domain.IndexMode, opts ...FileServerOption) *FileServer {
+	s := NewFileServer(src, cache, maxEntrySize, syncFillMax, revalidateTTL, rules, opts...)
 	switch mode {
 	case domain.IndexHTML, domain.IndexJSON:
 		s.indexMode = mode

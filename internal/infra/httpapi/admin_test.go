@@ -28,6 +28,7 @@ import (
 	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 	"github.com/ht4w5/cached/internal/infra/rules"
 )
 
@@ -38,11 +39,12 @@ type adminFixture struct {
 	main  *httptest.Server
 	admin *httptest.Server
 
-	src   *countingSource
-	cache *memorycache.Cache
-	files *app.FileServer
-	cfg   *config.Config
-	log   *bytes.Buffer
+	src     *countingSource
+	cache   *memorycache.Cache
+	files   *app.FileServer
+	cfg     *config.Config
+	limiter *ratelimit.Limiter
+	log     *bytes.Buffer
 }
 
 // newAdminFixture composes the stack the way cmd/cached does: the
@@ -99,11 +101,13 @@ func newAdminFixtureWithClock(t *testing.T, cfgYAML string, now func() time.Time
 	if err != nil {
 		t.Fatalf("rules.Compile: %v", err)
 	}
+	limiter := ratelimit.New(cfg.Cache.MaxDiskReadBytesPerSec)
 	files := app.NewFileServerWithAutoIndex(src, cache, cfg.Cache.MaxEntrySize,
-		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
+		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode,
+		app.WithDiskReadLimiter(limiter))
 	t.Cleanup(func() { stopLoaders(files) })
 
-	m := NewMetrics(cache)
+	m := NewMetrics(cache, limiter)
 	var logbuf bytes.Buffer
 	log := zerolog.New(&logbuf)
 
@@ -113,13 +117,14 @@ func newAdminFixtureWithClock(t *testing.T, cfgYAML string, now func() time.Time
 	t.Cleanup(admin.Close)
 
 	return &adminFixture{
-		main:  main,
-		admin: admin,
-		src:   src,
-		cache: cache,
-		files: files,
-		cfg:   cfg,
-		log:   &logbuf,
+		main:    main,
+		admin:   admin,
+		src:     src,
+		cache:   cache,
+		files:   files,
+		cfg:     cfg,
+		limiter: limiter,
+		log:     &logbuf,
 	}
 }
 
@@ -261,7 +266,7 @@ cache:
   max_size: 4MiB
   entry_list_path: /var/lib/cached/entries.jsonl
   entry_list_interval: 15s
-  prefill_bytes_per_sec: 8MiB
+  max_disk_read_bytes_per_sec: 8MiB
 admin:
   listen: 127.0.0.1:9090
 rules:
@@ -295,12 +300,12 @@ rules:
 			Listen string `json:"listen"`
 		} `json:"admin"`
 		Cache struct {
-			MaxSize            int64  `json:"max_size"`
-			SyncFillMax        int64  `json:"sync_fill_max"`
-			Shards             int    `json:"shards"`
-			EntryListPath      string `json:"entry_list_path"`
-			EntryListInterval  string `json:"entry_list_interval"`
-			PrefillBytesPerSec int64  `json:"prefill_bytes_per_sec"`
+			MaxSize                int64  `json:"max_size"`
+			SyncFillMax            int64  `json:"sync_fill_max"`
+			Shards                 int    `json:"shards"`
+			EntryListPath          string `json:"entry_list_path"`
+			EntryListInterval      string `json:"entry_list_interval"`
+			MaxDiskReadBytesPerSec int64  `json:"max_disk_read_bytes_per_sec"`
 		} `json:"cache"`
 		Log struct {
 			Level string `json:"level"`
@@ -357,8 +362,8 @@ rules:
 	if dump.Cache.EntryListInterval != "15s" {
 		t.Errorf("cache.entry_list_interval = %q, want 15s", dump.Cache.EntryListInterval)
 	}
-	if dump.Cache.PrefillBytesPerSec != 8<<20 {
-		t.Errorf("cache.prefill_bytes_per_sec = %d, want 8MiB", dump.Cache.PrefillBytesPerSec)
+	if dump.Cache.MaxDiskReadBytesPerSec != 8<<20 {
+		t.Errorf("cache.max_disk_read_bytes_per_sec = %d, want 8MiB", dump.Cache.MaxDiskReadBytesPerSec)
 	}
 	if dump.Log.Level != "info" {
 		t.Errorf("log.level = %q, want info", dump.Log.Level)

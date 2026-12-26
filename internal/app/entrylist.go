@@ -25,10 +25,6 @@ type EntryListOptions struct {
 	// Interval enables periodic entry-list snapshots; zero disables
 	// them (graceful shutdown still saves the final snapshot).
 	Interval time.Duration
-
-	// PrefillBytesPerSec caps the aggregate origin read rate during
-	// prefill; zero disables pacing. Negative values normalize to zero.
-	PrefillBytesPerSec int64
 }
 
 // EntryList coordinates background prefill and entry-list snapshots.
@@ -43,9 +39,6 @@ type EntryList struct {
 
 // NewEntryList builds the runtime over one serving stack and store.
 func NewEntryList(files *FileServer, store domain.EntryListStore, opts EntryListOptions, log zerolog.Logger) *EntryList {
-	if opts.PrefillBytesPerSec < 0 {
-		opts.PrefillBytesPerSec = 0
-	}
 	return &EntryList{files: files, store: store, log: log, opts: opts}
 }
 
@@ -93,7 +86,6 @@ func (e *EntryList) run(ctx context.Context) {
 		e.files.cache.RecordPrefillStart(total)
 		e.log.Info().
 			Int("total_entries", total).
-			Int64("rate_bytes_per_sec", e.opts.PrefillBytesPerSec).
 			Msg("prefill started")
 	}
 
@@ -194,7 +186,7 @@ type prefillAttempt struct {
 // limit and cancellation. Per-key causes are debug logs; the pass
 // summary carries the counts.
 func (e *EntryList) prefillAttempt(ctx context.Context, key string) prefillAttempt {
-	cand := e.files.openPrefillCandidate(key)
+	cand := e.files.openPrefillCandidate(ctx, key)
 	if cand.err != nil {
 		e.log.Debug().Err(cand.err).Str("key", key).Str("reason", cand.reason).Msg("prefill failed")
 		return prefillAttempt{result: domain.PrefillFailedResult}
@@ -205,12 +197,7 @@ func (e *EntryList) prefillAttempt(ctx context.Context, key string) prefillAttem
 	}
 
 	f := cand.file
-	pf := &pacedPrefillFile{
-		File:        &cancelableFile{File: f, ctx: ctx},
-		ctx:         ctx,
-		bytesPerSec: e.opts.PrefillBytesPerSec,
-	}
-	entry, stored, err := e.files.cache.Prefill(key, pf)
+	entry, stored, err := e.files.cache.Prefill(key, &cancelableFile{File: f, ctx: ctx})
 	_ = f.Close()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -224,49 +211,6 @@ func (e *EntryList) prefillAttempt(ctx context.Context, key string) prefillAttem
 		return prefillAttempt{result: domain.PrefillSkippedResult}
 	}
 	return prefillAttempt{result: domain.PrefillLoadedResult, bytes: entry.Size}
-}
-
-// prefillReadChunk bounds one paced prefill read so the limiter paces
-// large files smoothly rather than after whole-buffer reads.
-const prefillReadChunk = 64 << 10
-
-// pacedPrefillFile wraps an origin file with the prefill byte rate
-// limit and context cancellation. A zero rate leaves reads unpaced;
-// cancellation while sleeping discards the just-read bytes so the fill
-// unwinds through the normal reservation-release path instead of
-// committing after shutdown began.
-type pacedPrefillFile struct {
-	domain.File
-	ctx         context.Context
-	bytesPerSec int64
-}
-
-func (p *pacedPrefillFile) Read(b []byte) (int, error) {
-	if err := p.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if p.bytesPerSec > 0 && len(b) > prefillReadChunk {
-		b = b[:prefillReadChunk]
-	}
-	n, err := p.File.Read(b)
-	if n > 0 && p.bytesPerSec > 0 {
-		wait := time.Duration(float64(n) * float64(time.Second) / float64(p.bytesPerSec))
-		if wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-p.ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return 0, p.ctx.Err()
-			case <-timer.C:
-			}
-		}
-	}
-	return n, err
 }
 
 // PrefillDone reports whether the startup prefill pass completed
@@ -309,6 +253,3 @@ func (e *EntryList) saveSnapshot(reason string, successAtInfo bool) error {
 	ev.Str("path", path).Int("entries", len(keys)).Str("save", reason).Msg("entry list saved")
 	return nil
 }
-
-// compile-time reminder that the paced file is a domain.File.
-var _ domain.File = (*pacedPrefillFile)(nil)

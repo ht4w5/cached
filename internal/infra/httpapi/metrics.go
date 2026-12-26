@@ -35,6 +35,7 @@ import (
 	"github.com/ht4w5/cached/internal/domain"
 	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 )
 
 // latencyBuckets bounds the request-latency histogram: 0.25ms to ~8.2s
@@ -77,15 +78,17 @@ type LatencyStat struct {
 // metricSnapshot is the one cache snapshot a scrape refreshes every
 // scrape-time series from.
 type metricSnapshot struct {
-	stats domain.Stats
-	usage []domain.ShardUsage
+	stats    domain.Stats
+	usage    []domain.ShardUsage
+	diskRead ratelimit.Stats
 }
 
 // Metrics is the process metric set. Construct exactly one per cache
 // (cmd/cached does) and wrap the main handler with its Middleware.
 type Metrics struct {
-	cache *memorycache.Cache
-	set   *metrics.Set
+	cache    *memorycache.Cache
+	diskRead *ratelimit.Limiter
+	set      *metrics.Set
 
 	// Event-time (Middleware): latency by decision, and the windows
 	// behind /api/stats' latency summary.
@@ -115,6 +118,12 @@ type Metrics struct {
 	prefillFailed       *metrics.Counter
 	entryListSaveErrors *metrics.Counter
 
+	// Disk read rate limit observation, refreshed from the limiter's own
+	// atomics in the same snapshot as the cache stats.
+	diskReadBytes     *metrics.Counter
+	diskReadThrottled *metrics.Counter
+	diskReadWaitSecs  *metrics.FloatCounter
+
 	// snap is the snapshot the scrape-time gauges read.
 	snap atomic.Pointer[metricSnapshot]
 }
@@ -124,9 +133,10 @@ type Metrics struct {
 // one snapshot per scrape, plus ticket 10's sweep counters (drift and
 // opt-in integrity failures) refreshing the same way. Per-shard
 // gauges are one pair per configured shard, bounded by cache.shards.
-func NewMetrics(cache *memorycache.Cache) *Metrics {
+func NewMetrics(cache *memorycache.Cache, diskRead *ratelimit.Limiter) *Metrics {
 	m := &Metrics{
 		cache:        cache,
+		diskRead:     diskRead,
 		set:          metrics.NewSet(),
 		durations:    make(map[domain.Decision]*metrics.PrometheusHistogram, len(servingDecisions)),
 		windows:      make(map[domain.Decision]*latencyWindow, len(servingDecisions)),
@@ -175,6 +185,14 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 	}))
 	m.set.NewGauge("cached_prefill_keys", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.PrefillTotal) }))
 	m.set.NewGauge("cached_prefill_remaining", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.PrefillRemaining) }))
+
+	// Disk read rate limit gauges, from the same stashed snapshot.
+	m.set.NewGauge("cached_disk_read_limit_bytes_per_sec", m.snapGauge(func(s *metricSnapshot) float64 {
+		return float64(s.diskRead.LimitBytesPerSec)
+	}))
+	m.set.NewGauge("cached_disk_read_waiting", m.snapGauge(func(s *metricSnapshot) float64 {
+		return float64(s.diskRead.Waiting)
+	}))
 	for i := range cache.Usage() { // the shard count is fixed at construction
 		m.set.NewGauge(fmt.Sprintf("cached_shard_accounted_bytes{shard=\"%d\"}", i),
 			m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.usage[i].Accounted) }))
@@ -210,6 +228,11 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 	m.prefillSkipped = m.set.NewCounter("cached_prefill_skipped_total")
 	m.prefillFailed = m.set.NewCounter("cached_prefill_failed_total")
 	m.entryListSaveErrors = m.set.NewCounter("cached_entry_list_save_errors_total")
+
+	// Disk read rate limit counters, pre-registered at zero.
+	m.diskReadBytes = m.set.NewCounter("cached_disk_read_bytes_total")
+	m.diskReadThrottled = m.set.NewCounter("cached_disk_read_throttled_reads_total")
+	m.diskReadWaitSecs = m.set.NewFloatCounter("cached_disk_read_wait_seconds_total")
 
 	return m
 }
@@ -260,7 +283,8 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 func (m *Metrics) refresh() {
 	st := m.cache.Stats()
 	usage := m.cache.Usage()
-	m.snap.Store(&metricSnapshot{stats: st, usage: usage})
+	diskRead := m.diskRead.Stats()
+	m.snap.Store(&metricSnapshot{stats: st, usage: usage, diskRead: diskRead})
 
 	m.responses[domain.DecisionHit].Set(uint64(st.Hits))
 	m.responses[domain.DecisionMiss].Set(uint64(st.Misses))
@@ -296,6 +320,17 @@ func (m *Metrics) refresh() {
 	m.prefillSkipped.Set(uint64(st.PrefillSkipped))
 	m.prefillFailed.Set(uint64(st.PrefillFailed))
 	m.entryListSaveErrors.Set(uint64(st.EntryListSaveErrors))
+
+	// Disk read rate limit observation, from the limiter's snapshot.
+	m.diskReadBytes.Set(uint64(diskRead.BytesTotal))
+	m.diskReadThrottled.Set(uint64(diskRead.ThrottledReads))
+	m.diskReadWaitSecs.Set(diskRead.WaitSecondsTotal)
+}
+
+// DiskReadStats returns the limiter's observation snapshot (nil-safe:
+// disabled limits report zeros with LimitBytesPerSec 0).
+func (m *Metrics) DiskReadStats() ratelimit.Stats {
+	return m.diskRead.Stats()
 }
 
 // WriteExposition refreshes the scrape-time series from one snapshot

@@ -95,7 +95,7 @@ func newSweepFixture(t *testing.T, cfgYAML string) *sweepFixture {
 		cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet)
 	t.Cleanup(func() { stopLoaders(files) })
 
-	m := NewMetrics(cache)
+	m := NewMetrics(cache, nil)
 	var logbuf bytes.Buffer // the sweeper's log; startSweeper wraps it
 
 	main := httptest.NewServer(m.Middleware(NewHandler(files)))

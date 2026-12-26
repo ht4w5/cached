@@ -90,14 +90,17 @@ func (c *coalescer) stop() {
 // mid-read, a failed origin read) falls back to streaming each caller
 // its own origin copy (BYPASS): waiters never share a streaming
 // handle, because a handle belongs to exactly one response.
-func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision, plan fillPlan) (ServeFile, error) {
+func (s *FileServer) fillSync(ctx context.Context, name, urlPath string, decision domain.Decision, plan fillPlan) (ServeFile, error) {
 	v, err, _ := s.fills.sync.Do(name, func() (any, error) {
 		// Another request may have filled the key between this
 		// caller's lookup miss and the singleflight window.
 		if entry, ok := s.cache.Lookup(name); ok {
 			return entry, nil
 		}
-		f, err := s.src.Open(name)
+		// Sync fills are shared by the singleflight and independent of any
+		// one caller's request context; pace with background so the fill
+		// completes once started (the 64KiB quantum bounds shutdown waits).
+		f, err := s.openOrigin(context.Background(), name)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, urlPath)
 		}
@@ -122,7 +125,7 @@ func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision, pl
 		return ServeFile{}, err // the origin vanished under the request
 	}
 	// No shared entry: stream this caller's own origin copy.
-	return s.streamOrigin(name, urlPath)
+	return s.streamOrigin(ctx, name, urlPath)
 }
 
 // fillAsync answers a large miss immediately: the caller streams its
@@ -130,9 +133,9 @@ func (s *FileServer) fillSync(name, urlPath string, decision domain.Decision, pl
 // one background loader per key fills the entry; a subsequent request
 // hits RAM. A refused reservation silently drops the fill — the client
 // already got its streamed copy (ADR-0002).
-func (s *FileServer) fillAsync(name, urlPath string, plan fillPlan) (ServeFile, error) {
+func (s *FileServer) fillAsync(ctx context.Context, name, urlPath string, plan fillPlan) (ServeFile, error) {
 	s.spawnLoader(name, plan)
-	return s.streamOrigin(name, urlPath)
+	return s.streamOrigin(ctx, name, urlPath)
 }
 
 // spawnLoader starts the one background loader for name while none
@@ -157,7 +160,7 @@ func (s *FileServer) spawnLoader(name string, plan fillPlan) {
 // as the sync path, run detached from any request. The handle is
 // wrapped so Shutdown's cancellation stops the fill mid-read.
 func (s *FileServer) load(ctx context.Context, name string, plan fillPlan) {
-	f, err := s.src.Open(name)
+	f, err := s.openOrigin(ctx, name)
 	if err != nil {
 		return // the origin vanished; the next miss may retry
 	}

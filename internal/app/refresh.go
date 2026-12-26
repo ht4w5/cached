@@ -12,6 +12,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -121,7 +122,7 @@ func (s *FileServer) Refresh(urlPath string) (RefreshStatus, error) {
 	s.cache.Evict(name)
 	plan := s.planFill(aspects, st.Size)
 	if plan.mode == domain.FillSync {
-		file, err := s.fillSync(name, urlPath, domain.DecisionMiss, plan)
+		file, err := s.fillSync(context.Background(), name, urlPath, domain.DecisionMiss, plan)
 		if err != nil {
 			return "", err // the origin vanished between the stat and the fill
 		}

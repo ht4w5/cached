@@ -108,10 +108,9 @@ const (
 	// DefaultCacheEntryListInterval disables periodic entry-list
 	// snapshots by default; graceful shutdown still saves the final list.
 	DefaultCacheEntryListInterval time.Duration = 0
-	// DefaultCachePrefillBytesPerSec caps restart prefill origin reads
-	// at 64MiB/s by default so prefill cannot overwhelm the disk. Zero
-	// disables the rate limit.
-	DefaultCachePrefillBytesPerSec int64 = 64 << 20
+	// DefaultCacheMaxDiskReadBytesPerSec disables the global origin
+	// disk read rate limit by default: zero means unlimited.
+	DefaultCacheMaxDiskReadBytesPerSec int64 = 0
 
 	// DefaultAutoindexMode is the autoindex default: html keeps the
 	// listings a mirror converting from nginx `autoindex on` had
@@ -317,10 +316,10 @@ type Cache struct {
 	// list). Meaningful only with EntryListPath.
 	EntryListInterval time.Duration
 
-	// PrefillBytesPerSec caps the aggregate origin read rate during
-	// restart prefill (bytes per second); zero disables pacing. Normal
-	// request fills and loaders are never rate-limited.
-	PrefillBytesPerSec int64
+	// MaxDiskReadBytesPerSec caps the process-wide aggregate rate of
+	// origin-file byte reads (sync fills, async loaders, BYPASS streams,
+	// and restart prefill) in bytes per second. Zero disables the limit.
+	MaxDiskReadBytesPerSec int64
 }
 
 // Autoindex mirrors the YAML `autoindex` section (ticket 08): the
@@ -489,9 +488,11 @@ type cacheFile struct {
 	IntegrityInterval scalar `yaml:"integrity_interval"`
 
 	// Restart prefill / entry-list persistence.
-	EntryListPath      scalar `yaml:"entry_list_path"`
-	EntryListInterval  scalar `yaml:"entry_list_interval"`
-	PrefillBytesPerSec scalar `yaml:"prefill_bytes_per_sec"`
+	EntryListPath     scalar `yaml:"entry_list_path"`
+	EntryListInterval scalar `yaml:"entry_list_interval"`
+
+	// Global origin disk read rate limit (0 disables).
+	MaxDiskReadBytesPerSec scalar `yaml:"max_disk_read_bytes_per_sec"`
 
 	// Later holds every unrecognized cache key, raw and unused until
 	// its slice types it.
@@ -649,9 +650,9 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		IntegrityCheck:    DefaultCacheIntegrityCheck,
 		IntegrityInterval: DefaultCacheIntegrityInterval,
 
-		EntryListPath:      DefaultCacheEntryListPath,
-		EntryListInterval:  DefaultCacheEntryListInterval,
-		PrefillBytesPerSec: DefaultCachePrefillBytesPerSec,
+		EntryListPath:          DefaultCacheEntryListPath,
+		EntryListInterval:      DefaultCacheEntryListInterval,
+		MaxDiskReadBytesPerSec: DefaultCacheMaxDiskReadBytesPerSec,
 	}
 	if file.Cache.MaxSize != "" {
 		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
@@ -773,12 +774,15 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	if err := applyDuration("cache.entry_list_interval", file.Cache.EntryListInterval, &cfg.Cache.EntryListInterval); err != nil {
 		return nil, err
 	}
-	if file.Cache.PrefillBytesPerSec != "" {
-		n, err := ParseSize(string(file.Cache.PrefillBytesPerSec))
+	if _, retired := file.Cache.Later["prefill_bytes_per_sec"]; retired {
+		return nil, fmt.Errorf("cache.prefill_bytes_per_sec has been retired; use cache.max_disk_read_bytes_per_sec instead")
+	}
+	if file.Cache.MaxDiskReadBytesPerSec != "" {
+		n, err := ParseSize(string(file.Cache.MaxDiskReadBytesPerSec))
 		if err != nil {
-			return nil, fmt.Errorf("cache.prefill_bytes_per_sec: %w", err)
+			return nil, fmt.Errorf("cache.max_disk_read_bytes_per_sec: %w", err)
 		}
-		cfg.Cache.PrefillBytesPerSec = n
+		cfg.Cache.MaxDiskReadBytesPerSec = n
 	}
 	if cli.CacheSize != "" { // the flag wins over the file and the default
 		n, err := parseCacheSize("--cache-size", cli.CacheSize)

@@ -17,6 +17,7 @@ import (
 	"github.com/ht4w5/cached/internal/infra/entrylist"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 	"github.com/ht4w5/cached/internal/infra/rules"
 )
 
@@ -223,70 +224,44 @@ func TestEntryListCountsOriginOpenFailure(t *testing.T) {
 	}
 }
 
-func TestEntryListRateLimitPacesPrefillReads(t *testing.T) {
-	// One 400-byte origin file at 4000 bytes/sec must take ~100ms on the
-	// paced read path; unpaced rate 0 returns without sleeping.
-	content := strings.Repeat("x", 400)
+func TestEntryListPrefillObeysSharedDiskReadLimit(t *testing.T) {
+	// 200KB read through the shared limiter at 4MiB/s: the first 64KiB
+	// chunk is immediate, later chunks pace at ~16ms each.
+	content := strings.Repeat("x", 200_000)
 	f := newEntryListFixture(t, map[string]string{"slow.bin": content}, nil, nil, 1<<20)
 	if err := f.store.Save([]string{"slow.bin"}); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{PrefillBytesPerSec: 4000}, f.logger())
+	f.files.readLimiter = ratelimit.New(4 << 20)
 	start := time.Now()
+	el := NewEntryList(f.files, f.store, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "paced prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()
 	elapsed := time.Since(start)
-	if !raceEnabled && elapsed < 70*time.Millisecond {
-		t.Errorf("paced prefill took %v, want >= 70ms for 400 bytes at 4000 B/s", elapsed)
+	if !raceEnabled && elapsed < 35*time.Millisecond {
+		t.Errorf("paced prefill took %v, want >= 35ms for 200KB at 4MiB/s", elapsed)
 	}
 	if st := f.cache.Stats(); st.PrefillLoaded != 1 || st.PrefillFailed != 0 {
 		t.Errorf("paced prefill stats = %+v, want loaded=1 failed=0", st)
 	}
-
-	// Rate 0 bypasses the pacing wrapper's sleep.
-	pf := &pacedPrefillFile{File: &staticFile{data: []byte(content)}, ctx: context.Background(), bytesPerSec: 0}
-	start = time.Now()
-	buf := make([]byte, len(content))
-	if _, err := pf.Read(buf); err != nil {
-		t.Fatalf("unpaced Read: %v", err)
-	}
-	if elapsed := time.Since(start); !raceEnabled && elapsed > 50*time.Millisecond {
-		t.Errorf("unpaced Read took %v, want immediate", elapsed)
+	if st := f.files.readLimiter.Stats(); st.BytesTotal < int64(len(content)) || st.ThrottledReads == 0 {
+		t.Errorf("limiter stats = %+v, want admitted bytes and throttled reads", st)
 	}
 }
-
-type staticFile struct{ data []byte }
-
-func (f *staticFile) Read(p []byte) (int, error) {
-	if len(f.data) == 0 {
-		return 0, errEOF
-	}
-	n := copy(p, f.data)
-	f.data = f.data[n:]
-	return n, nil
-}
-func (f *staticFile) Seek(offset int64, whence int) (int64, error) { return 0, nil }
-func (f *staticFile) Close() error                                 { return nil }
-func (f *staticFile) Stat() (domain.FileStat, error) {
-	return domain.FileStat{Size: int64(len(f.data))}, nil
-}
-
-var errEOF = errors.New("EOF")
 
 func TestEntryListCancellationStopsPacedPrefillAndPreservesList(t *testing.T) {
 	// A huge paced file keeps prefill in its first read sleep until
 	// canceled: stop returns promptly, the observation shows remaining
 	// work, and the final save refuses to overwrite the old list.
-	content := strings.Repeat("x", 10_000)
+	content := strings.Repeat("x", 200_000)
 	f := newEntryListFixture(t, map[string]string{"slow.bin": content}, nil, nil, 1<<20)
+	f.files.readLimiter = ratelimit.New(1000) // 200KB takes ~200s; cancel stops the wait
 	oldKeys := []string{"slow.bin"}
 	if err := f.store.Save(oldKeys); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{
-		PrefillBytesPerSec: 1000, // 10s for this file
-	}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "prefill active", func() bool { return f.cache.Stats().PrefillActive })
 

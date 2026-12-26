@@ -158,10 +158,15 @@ cache:
   entry_list_interval: 0s       # optional periodic atomic entry-list snapshots for crash
                                 # resilience (0s = shutdown-only); ignored when
                                 # entry_list_path is empty (startup warns)
-  prefill_bytes_per_sec: 64MiB  # restart prefill read-rate cap (bytes per second); 64MiB
-                                # by default so prefill cannot overwhelm the origin disk.
-                                # 0 disables pacing. Normal request fills/loaders are never
-                                # rate-limited.
+  max_disk_read_bytes_per_sec: 0 # process-wide origin disk read rate limit (bytes per
+                                # second; size form, e.g. 64MiB). Applies to every origin
+                                # byte read: sync fills, async loaders, BYPASS streams,
+                                # and restart prefill. 0 disables the limit (default).
+                                # Reads wait for their byte budget (pacing, not rejection);
+                                # metadata stats/readdir are not limited. Long paced reads
+                                # hold cache reservations longer, so pair with
+                                # max_reserved_ratio when it is enabled. The old
+                                # prefill_bytes_per_sec key is retired and rejected.
 
 # Path rules (ADR-0003): evaluated LINEARLY, first match wins —
 # exceptions are expressed by ordering a more specific rule FIRST

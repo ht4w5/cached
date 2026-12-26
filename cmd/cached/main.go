@@ -23,6 +23,7 @@ import (
 	"github.com/ht4w5/cached/internal/infra/httpapi"
 	"github.com/ht4w5/cached/internal/infra/logging"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 	"github.com/ht4w5/cached/internal/infra/rules"
 )
 
@@ -118,6 +119,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Str("dirty", identity.Dirty()).
 		Str("go_version", identity.GoVersion()).
 		Str("platform", identity.Platform()).
+		Int64("max_disk_read_bytes_per_sec", cfg.Cache.MaxDiskReadBytesPerSec).
 		Msg("starting")
 	if cfg.SourcePath != "" {
 		log.Info().
@@ -166,9 +168,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// One process-wide origin disk read rate limiter shared by all byte
+	// read paths (sync fills, async loaders, BYPASS streams, prefill).
+	// Zero disables the limit (nil limiter, no wrapping).
+	diskReadLimiter := ratelimit.New(cfg.Cache.MaxDiskReadBytesPerSec)
+
 	// Autoindex (ticket 08): listings ride the same cache machinery as
 	// files, with their rules matched as path_type: dir.
-	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
+	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode, app.WithDiskReadLimiter(diskReadLimiter))
 
 	// Optional restart prefill (entry list): enabled only when a path is
 	// configured. The store persists only origin-file keys; the runtime
@@ -176,8 +183,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var entryList *app.EntryList
 	if cfg.Cache.EntryListPath != "" {
 		entryList = app.NewEntryList(files, entrylist.New(cfg.Cache.EntryListPath), app.EntryListOptions{
-			Interval:           cfg.Cache.EntryListInterval,
-			PrefillBytesPerSec: cfg.Cache.PrefillBytesPerSec,
+			Interval: cfg.Cache.EntryListInterval,
 		}, log)
 	}
 
@@ -185,7 +191,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// main handler records each completed request's latency by
 	// decision; the admin listener's /metrics exposes it with the
 	// cache's aggregates.
-	m := httpapi.NewMetrics(cache)
+	m := httpapi.NewMetrics(cache, diskReadLimiter)
 
 	servers := []app.Server{
 		httpapi.New(

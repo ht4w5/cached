@@ -211,4 +211,8 @@ the rule layer applies them. The fixed-window minimum-access admission
 gate (`cache.min_accesses` / `cache.access_window`, ADR-0005) is also
 not modeled by the simulator: it is disabled by default and the parity
 test constructs its cache with the gate disabled, so the retention policy
-and hard-cap parity results are unchanged when the gate is off.
+and hard-cap parity results are unchanged when the gate is off. The global
+origin disk read rate limit (`cache.max_disk_read_bytes_per_sec`, ADR-0008)
+is likewise not modeled: the simulator is timing-free, the limit is disabled
+by default, and it does not alter admission or retention, so parity is
+unchanged when it is off.

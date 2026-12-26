@@ -114,8 +114,9 @@ no authentication.
 Every shipped knob is documented with its default in
 [config.example.yaml](config.example.yaml) — server (TCP or `unix:` listen), http
 (timeouts, h2c), admin, autoindex mode, the cache (hard cap, admission cutoffs,
-W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps, and the
-optional entry-list prefill), the ordered `rules[]` list, and logging.
+W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps, the
+optional entry-list prefill, and the disk read rate limit), the ordered `rules[]`
+list, and logging.
 Start a deployment file from it. Values parse the human forms: sizes `40GiB`,
 durations `30s`, socket modes `0660`. Invalid values and invalid rules abort
 startup naming the offending key — `--check-config` exercises that whole path
@@ -141,14 +142,46 @@ into restart prefill with `cache.entry_list_path`: the service persists only the
 ordered list of cached **origin-file keys** (no bytes or entry stats), atomically
 on graceful shutdown (plus optional periodic snapshots via
 `cache.entry_list_interval`, default `0s`), and on startup prefills those paths
-from the origin in the background without blocking listening or readiness. The
-prefill read rate is capped by `cache.prefill_bytes_per_sec` (default `64MiB`/s,
-`0` disables pacing), respects current rules and the hard cap / reservation
-budget, skips missing or disallowed paths, and never counts as user traffic.
+from the origin in the background without blocking listening or readiness. Prefill
+obeys the global disk read rate limit below, respects current rules and the hard
+cap / reservation budget, skips missing or disallowed paths, and never counts as
+user traffic.
 Listings are not persisted and regenerate lazily. If a restart interrupts prefill,
 the old list is left intact instead of being overwritten with a partial subset;
 prefill progress and outcomes are visible in logs, `/api/stats` (`prefill`) and
 `/metrics` (`cached_prefill_*`). See [ADR-0007](docs/adr/0007-entry-list-prefill.md).
+
+### Disk read rate limit
+
+`cache.max_disk_read_bytes_per_sec` (size form, e.g. `64MiB`; default `0` =
+unlimited) caps the process-wide aggregate rate of origin-file byte reads across
+**all four read paths**: sync fills, async loaders, BYPASS streams, and restart
+prefill. One shared limiter governs them, so concurrent readers share the budget
+rather than each getting their own. Metadata calls (`Stat` / `ReadDir`) and
+non-origin disk I/O (config and entry-list files) are not limited.
+
+The limit is backpressure, not rejection: a read waits for its byte budget in
+64KiB quanta before issuing the disk read and is canceled by request/loader/
+shutdown contexts. Nothing fails or bypasses because of the limit. A fresh limiter
+admits the first read immediately, then keeps aggregate throughput at the
+configured rate. Setting it to `0` disables the limiter entirely (no wrapper, no
+overhead, preserving current behavior).
+
+Operational consequences: throttled sync fills make requests wait longer, BYPASS
+downloads stream slower in aggregate, and long fills hold cache reservations
+longer (relevant when `cache.max_reserved_ratio` is enabled). Files already in RAM
+(`HIT`/`MISS`/`STALE` response bodies) are unaffected. The retired
+`cache.prefill_bytes_per_sec` key is rejected at startup with a migration message
+naming `cache.max_disk_read_bytes_per_sec`.
+
+Observation is exposed on both admin surfaces: `/api/stats` has a `disk_read`
+object (`limit_bytes_per_sec`, `bytes_total`, `throttled_reads`,
+`wait_seconds_total`, `waiting`), and `/metrics` exports
+`cached_disk_read_limit_bytes_per_sec` (gauge),
+`cached_disk_read_bytes_total`, `cached_disk_read_throttled_reads_total`,
+`cached_disk_read_wait_seconds_total` (counters), and `cached_disk_read_waiting`
+(gauge). The bundled Grafana dashboard includes panels for limit/throughput and
+throttling pressure. See [ADR-0008](docs/adr/0008-disk-read-rate-limit.md).
 
 ## Putting nginx in front
 
@@ -299,7 +332,7 @@ A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it
 ```
 GET  /healthz                  readiness: the origin root answers a stat
 GET  /metrics                  Prometheus text exposition
-GET  /api/stats                decision counters, hit ratio, byte accounting, fills, prefill observation, latency summary
+GET  /api/stats                decision counters, hit ratio, byte accounting, fills, disk read rate limit, prefill observation, latency summary
 GET  /api/config               every effective runtime value, compiled rules, identity included
 GET  /api/entries              retention dump: ?sort=bytes|hits|size|recent, ?limit=N (default 100)
 POST /api/refresh?path=<rel>   force revalidation — returns refreshed | refreshing | not_cached
@@ -314,6 +347,9 @@ Metrics are bounded-cardinality aggregates only (no per-file series):
 shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
 counters, `cached_build_info{version=...,commit=...,build_date=...,dirty=...,go_version=...,platform=...}`
 (one series), `cached_admission_gated_total`, `cached_reservation_refused_total`,
+the disk-read-rate-limit series `cached_disk_read_limit_bytes_per_sec`,
+`cached_disk_read_bytes_total`, `cached_disk_read_throttled_reads_total`,
+`cached_disk_read_wait_seconds_total`, `cached_disk_read_waiting`,
 the restart-prefill series `cached_prefill_active`, `cached_prefill_keys`,
 `cached_prefill_remaining`, `cached_prefill_loaded_total`,
 `cached_prefill_bytes_total`, `cached_prefill_skipped_total`,
@@ -359,4 +395,4 @@ backend's own responses, so the same `curl` works against the listen address dir
 - [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
   hard cap, `0003` linear first-match-wins rules, `0005` fixed-window
   minimum-access admission gate, `0006` reservation-budget safety net, `0007`
-  entry-list persistence and restart prefill.
+  entry-list persistence and restart prefill, `0008` global disk read rate limit.

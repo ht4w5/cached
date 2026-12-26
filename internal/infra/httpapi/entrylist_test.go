@@ -45,7 +45,7 @@ func newPrefillHTTPStack(t *testing.T, root string, ruleSet domain.RuleSet, maxE
 	}
 	files := app.NewFileServerWithAutoIndex(src, cache, maxEntrySize, 1<<30, 0, ruleSet, domain.IndexOff)
 	t.Cleanup(files.Shutdown)
-	m := NewMetrics(cache)
+	m := NewMetrics(cache, nil)
 	srv := httptest.NewServer(m.Middleware(NewHandler(files)))
 	t.Cleanup(srv.Close)
 	return &prefillHTTPStack{srv: srv, src: src, cache: cache, files: files}

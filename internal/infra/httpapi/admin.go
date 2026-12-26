@@ -25,6 +25,7 @@ import (
 	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
 	"github.com/ht4w5/cached/internal/infra/memorycache"
+	"github.com/ht4w5/cached/internal/infra/ratelimit"
 )
 
 // Admin is the admin API and metrics handler: an http.Handler for the
@@ -409,6 +410,8 @@ func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 		AdmissionGated:     st.AdmissionGated,
 		ReservationRefused: st.ReservationRefusals,
 
+		DiskRead: a.metrics.DiskReadStats(),
+
 		Prefill: prefillStatsJSON{
 			Active:     st.PrefillActive,
 			Total:      st.PrefillTotal,
@@ -455,6 +458,11 @@ type statsJSON struct {
 	// evicted (the request streams BYPASS; the hard cap was not the
 	// binding constraint).
 	ReservationRefused int64 `json:"reservation_refused"`
+
+	// DiskRead reports the process-wide origin disk read rate limit:
+	// configured limit and limiter observation counters. All zero with
+	// limit=0 when the limit is disabled.
+	DiskRead ratelimit.Stats `json:"disk_read"`
 
 	// Prefill reports restart prefill observation: whether the background
 	// pass is active, its list size/remaining keys, and loaded/skipped/
@@ -575,9 +583,9 @@ type cacheJSON struct {
 	IntegrityInterval string `json:"integrity_interval"`
 
 	// Restart prefill / entry-list persistence.
-	EntryListPath      string `json:"entry_list_path"`
-	EntryListInterval  string `json:"entry_list_interval"`
-	PrefillBytesPerSec int64  `json:"prefill_bytes_per_sec"`
+	EntryListPath          string `json:"entry_list_path"`
+	EntryListInterval      string `json:"entry_list_interval"`
+	MaxDiskReadBytesPerSec int64  `json:"max_disk_read_bytes_per_sec"`
 }
 
 type logJSON struct {
@@ -647,9 +655,9 @@ func (a *Admin) configDump() configJSON {
 			IntegrityCheck:    cfg.Cache.IntegrityCheck,
 			IntegrityInterval: cfg.Cache.IntegrityInterval.String(),
 
-			EntryListPath:      cfg.Cache.EntryListPath,
-			EntryListInterval:  cfg.Cache.EntryListInterval.String(),
-			PrefillBytesPerSec: cfg.Cache.PrefillBytesPerSec,
+			EntryListPath:          cfg.Cache.EntryListPath,
+			EntryListInterval:      cfg.Cache.EntryListInterval.String(),
+			MaxDiskReadBytesPerSec: cfg.Cache.MaxDiskReadBytesPerSec,
 		},
 		Log: logJSON{
 			Level:  cfg.Log.Level,

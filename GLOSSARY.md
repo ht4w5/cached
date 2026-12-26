@@ -100,6 +100,10 @@ _Avoid_: "preload", "restore", "warm-up", "warm" (bytes are re-read from the ori
 An absolute filesystem path prefix that a symlink inside the served tree may resolve into, in addition to the repository root. Configured under `server.allowed_prefixes`; never a URL namespace (requests always start at the root), and a symlink resolving outside every allowed prefix is absent.
 _Avoid_: "extra root", "alias" for the configuration concept.
 
+**Disk read rate limit**:
+The optional process-wide cap (`cache.max_disk_read_bytes_per_sec`) on aggregate origin-file byte throughput across sync fills, async loaders, BYPASS streams, and restart prefill. Each read waits for its byte budget before touching the origin (backpressure, never rejection); metadata `Stat` / `ReadDir` calls and non-origin I/O are not limited. Disabled at `0` (unlimited).
+_Avoid_: "speed limit", "throttle" (the latter is a verb for the effect, not the concept)
+
 ### Policy
 
 **Admission gate**:

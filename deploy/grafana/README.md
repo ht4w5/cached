@@ -15,6 +15,8 @@ Panels cover:
 - cache vs disk byte rates (`cached_bytes_served_total{source}`)
 - fills by mode (`cached_fills_total{mode}`) and rule decisions (`kind`)
 - reservation-budget refusal rate and total (`cached_reservation_refused_total`)
+- disk read rate limit configured/admitted throughput and throttling pressure
+  (`cached_disk_read_*`)
 - restart prefill state, progress, and outcomes (`cached_prefill_*`) plus
   entry-list save errors (`cached_entry_list_save_errors_total`)
 - entries, evictions, accounted vs reserved memory
