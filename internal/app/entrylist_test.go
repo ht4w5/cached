@@ -246,7 +246,7 @@ func TestEntryListPrefillObeysSharedDiskReadLimit(t *testing.T) {
 		t.Errorf("paced prefill stats = %+v, want loaded=1 failed=0", st)
 	}
 	if st := f.files.readLimiter.Stats(); st.BytesTotal < int64(len(content)) || st.ThrottledReads == 0 {
-		t.Errorf("limiter stats = %+v, want admitted bytes and throttled reads", st)
+		t.Errorf("limiter stats = %+v, want admitted bytes and paced reads", st)
 	}
 }
 

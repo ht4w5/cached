@@ -4,8 +4,6 @@ import (
 	"context"
 	"io"
 	"net/http"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +63,7 @@ func TestDiskReadRateLimitObservationActive(t *testing.T) {
 		t.Fatal("configured limit must construct a limiter")
 	}
 
-	// First reservation is immediate and moves bytes_total without throttling.
+	// First reservation is immediate and moves bytes_total without waiting.
 	if err := f.limiter.Wait(context.Background(), rate); err != nil {
 		t.Fatalf("immediate Wait: %v", err)
 	}
@@ -75,7 +73,7 @@ func TestDiskReadRateLimitObservationActive(t *testing.T) {
 	}
 
 	// A second reservation blocks on the reserved second: both surfaces show
-	// the waiting reader and the throttled read.
+	// the waiting reader and the paced read.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- f.limiter.Wait(ctx, 64<<10) }()
@@ -117,28 +115,14 @@ func TestDiskReadRateLimitObservationActive(t *testing.T) {
 		t.Errorf("WaitSecondsTotal after blocked wait = %v, want > 0", s.WaitSecondsTotal)
 	}
 	_, body = adminGet(t, f.admin.URL+"/metrics")
-	waitSecs, err := metricByName(body, "cached_disk_read_wait_seconds_total")
-	if err != nil {
-		t.Fatalf("wait seconds metric: %v", err)
+	m = parseExposition(t, body)
+	waitSecs, ok := m["cached_disk_read_wait_seconds_total"]
+	if !ok {
+		t.Fatal("cached_disk_read_wait_seconds_total missing from exposition")
 	}
 	if waitSecs <= 0 {
 		t.Errorf("cached_disk_read_wait_seconds_total = %v, want > 0 after blocked wait", waitSecs)
 	}
-}
-
-// metricByName extracts one unlabeled series value from a raw exposition body.
-func metricByName(body, name string) (float64, error) {
-	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		gotName, value, ok := strings.Cut(line, " ")
-		if ok && gotName == name {
-			return strconv.ParseFloat(value, 64)
-		}
-	}
-	return 0, io.EOF
 }
 
 func TestDiskReadRateLimitPacesServingReadPaths(t *testing.T) {
@@ -186,7 +170,7 @@ func TestDiskReadRateLimitPacesServingReadPaths(t *testing.T) {
 			}
 			st := f.limiter.Stats()
 			if st.LimitBytesPerSec != rate || st.BytesTotal < bigSize || st.ThrottledReads == 0 {
-				t.Errorf("limiter stats = %+v, want limit=%d bytes>=%d throttled>0", st, rate, bigSize)
+				t.Errorf("limiter stats = %+v, want limit=%d bytes>=%d waited>0", st, rate, bigSize)
 			}
 		})
 	}
@@ -231,6 +215,6 @@ func TestDiskReadRateLimitPacesAsyncLoader(t *testing.T) {
 	}
 	st := f.limiter.Stats()
 	if st.LimitBytesPerSec != rate || st.BytesTotal < bigSize || st.ThrottledReads == 0 {
-		t.Errorf("limiter stats = %+v, want limit=%d bytes>=%d throttled>0 (loader read full file)", st, rate, bigSize)
+		t.Errorf("limiter stats = %+v, want limit=%d bytes>=%d waited>0 (loader read full file)", st, rate, bigSize)
 	}
 }

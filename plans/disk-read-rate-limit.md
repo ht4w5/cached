@@ -68,7 +68,7 @@ dependency:
     by the singleflight and already independent of any one caller's request context;
     a 64 KiB wait bounds shutdown latency.
   - **prefill** (`EntryList`): wrap with the prefill context so cancellation
-    interrupts a throttled wait immediately. `EntryList` obtains the shared limiter
+    interrupts a rate-limited wait immediately. `EntryList` obtains the shared limiter
     from `FileServer` (or receives it alongside it) — no separate limiter instance.
 - Remove `EntryListOptions.PrefillBytesPerSec`, `pacedPrefillFile`, and the prefill
   rate-key test coverage; keep prefill's cancellation path, `cancelableFile`, and
@@ -136,7 +136,7 @@ admin router):
   (`deploy/grafana/cached-overview.json`, plus its coverage description in
   `deploy/grafana/README.md`) with disk-read-rate-limit panels: configured limit
   and admitted origin throughput (`cached_disk_read_limit_bytes_per_sec`,
-  `rate(cached_disk_read_bytes_total[...])`), and throttling pressure
+  `rate(cached_disk_read_bytes_total[...])`), and pacing pressure
   (`rate(cached_disk_read_throttled_reads_total[...])`,
   `rate(cached_disk_read_wait_seconds_total[...])`, `cached_disk_read_waiting`).
   Refresh the dashboard's top-level `description` to mention the new observation.
@@ -210,7 +210,7 @@ admin router):
       read paths in `internal/app`; keep sync fills on background context and retain
       `cancelableFile` cancellation.
 - [x] Remove `PrefillBytesPerSec`/`pacedPrefillFile` from `entrylist.go` and tests;
-      ensure prefill cancellation still stops an in-progress throttled read and
+      ensure prefill cancellation still stops an in-progress rate-limited read and
       preserves the entry list, and that prefill obeys the global limiter.
 - [x] Update `/api/config` JSON and tests (`prefill_bytes_per_sec` →
       `max_disk_read_bytes_per_sec`); keep prefill stats/metrics unchanged.
@@ -224,7 +224,7 @@ admin router):
       behavior unchanged.
 - [x] Update `config.example.yaml`, `README.md`, `GLOSSARY.md`, `docs/replay.md`;
       add ADR-0008; extend `deploy/grafana/cached-overview.json` with the disk read
-      rate limit/throttling panels and update `deploy/grafana/README.md` coverage.
+      rate limit/pacing panels and update `deploy/grafana/README.md` coverage.
 - [x] Run verification and fix regressions.
 
 ## Verification
@@ -239,7 +239,7 @@ admin router):
 - Manual: run with a low `cache.max_disk_read_bytes_per_sec` and confirm aggregate
   throughput across concurrent BYPASS downloads + fills/prefill stays near the cap;
   confirm `0` (default) behaves as before and `/api/config` reports the effective
-  value. While traffic is throttled, check `/api/stats.disk_read` and `/metrics`: the
+  value. While traffic is rate-limited, check `/api/stats.disk_read` and `/metrics`: the
   limit gauge matches config, `bytes_total`/`throttled_reads`/`wait_seconds_total`
   advance, `waiting` is nonzero under contention, and all are zero with limit `0`.
   Validate the dashboard JSON parses and its new panel queries resolve against the

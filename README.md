@@ -167,10 +167,11 @@ admits the first read immediately, then keeps aggregate throughput at the
 configured rate. Setting it to `0` disables the limiter entirely (no wrapper, no
 overhead, preserving current behavior).
 
-Operational consequences: throttled sync fills make requests wait longer, BYPASS
-downloads stream slower in aggregate, and long fills hold cache reservations
-longer (relevant when `cache.max_reserved_ratio` is enabled). Files already in RAM
-(`HIT`/`MISS`/`STALE` response bodies) are unaffected. The retired
+Operational consequences: rate-limited sync fills make MISS/STALE requests wait
+longer, BYPASS downloads stream slower in aggregate, and long fills hold cache
+reservations longer (relevant when `cache.max_reserved_ratio` is enabled). HIT
+responses served from RAM are unaffected; MISS and STALE bodies that come from a
+synchronous fill wait for the paced read. The retired
 `cache.prefill_bytes_per_sec` key is rejected at startup with a migration message
 naming `cache.max_disk_read_bytes_per_sec`.
 
@@ -181,7 +182,7 @@ object (`limit_bytes_per_sec`, `bytes_total`, `throttled_reads`,
 `cached_disk_read_bytes_total`, `cached_disk_read_throttled_reads_total`,
 `cached_disk_read_wait_seconds_total` (counters), and `cached_disk_read_waiting`
 (gauge). The bundled Grafana dashboard includes panels for limit/throughput and
-throttling pressure. See [ADR-0008](docs/adr/0008-disk-read-rate-limit.md).
+pacing pressure. See [ADR-0008](docs/adr/0008-disk-read-rate-limit.md).
 
 ## Putting nginx in front
 

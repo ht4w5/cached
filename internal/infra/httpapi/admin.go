@@ -410,7 +410,7 @@ func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 		AdmissionGated:     st.AdmissionGated,
 		ReservationRefused: st.ReservationRefusals,
 
-		DiskRead: a.metrics.DiskReadStats(),
+		DiskRead: a.metrics.diskRead.Stats(),
 
 		Prefill: prefillStatsJSON{
 			Active:     st.PrefillActive,

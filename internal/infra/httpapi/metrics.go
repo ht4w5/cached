@@ -327,12 +327,6 @@ func (m *Metrics) refresh() {
 	m.diskReadWaitSecs.Set(diskRead.WaitSecondsTotal)
 }
 
-// DiskReadStats returns the limiter's observation snapshot (nil-safe:
-// disabled limits report zeros with LimitBytesPerSec 0).
-func (m *Metrics) DiskReadStats() ratelimit.Stats {
-	return m.diskRead.Stats()
-}
-
 // WriteExposition refreshes the scrape-time series from one snapshot
 // and writes the whole set in Prometheus text format.
 func (m *Metrics) WriteExposition(w io.Writer) {

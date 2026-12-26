@@ -51,21 +51,12 @@ type Limiter struct {
 // limit and returns nil, so callers can pass the nil limiter around and
 // skip wrapping entirely.
 func New(bytesPerSec int64) *Limiter {
-	if bytesPerSec <= 0 {
-		return nil
-	}
 	return newWithHooks(bytesPerSec, time.Now, sleepContext)
 }
 
 func newWithHooks(bytesPerSec int64, now func() time.Time, sleep func(context.Context, time.Duration) error) *Limiter {
 	if bytesPerSec <= 0 {
 		return nil
-	}
-	if now == nil {
-		now = time.Now
-	}
-	if sleep == nil {
-		sleep = sleepContext
 	}
 	return &Limiter{bytesPerSec: bytesPerSec, now: now, sleep: sleep}
 }

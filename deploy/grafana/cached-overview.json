@@ -1,7 +1,7 @@
 {
   "uid": "cached-overview",
   "title": "cached — Cache Overview",
-  "description": "Operational dashboard for cached's Prometheus /metrics endpoint: serving decisions, latency, byte sources, fills, rule decisions, reservation-budget refusals, disk read rate limit throughput/throttling, restart prefill state/progress/outcomes and entry-list save errors, memory accounting, per-shard skew, and sweep findings.",
+  "description": "Operational dashboard for cached's Prometheus /metrics endpoint: serving decisions, latency, byte sources, fills, rule decisions, reservation-budget refusals, disk read rate limit throughput/pacing, restart prefill state/progress/outcomes and entry-list save errors, memory accounting, per-shard skew, and sweep findings.",
   "tags": ["cached", "cache", "prometheus"],
   "timezone": "browser",
   "schemaVersion": 41,
@@ -1400,7 +1400,7 @@
     {
       "id": 36,
       "type": "timeseries",
-      "title": "Disk read throttled reads rate",
+      "title": "Disk read paced reads rate",
       "description": "Origin reads per second that had to wait for the shared disk read byte budget.",
       "gridPos": { "x": 8, "y": 82, "w": 8, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
@@ -1408,7 +1408,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(cached_disk_read_throttled_reads_total{job=~\"$job\"}[$__rate_interval]))",
-          "legendFormat": "throttled reads/s"
+          "legendFormat": "paced reads/s"
         }
       ],
       "fieldConfig": {

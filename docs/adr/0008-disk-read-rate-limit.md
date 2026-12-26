@@ -32,11 +32,11 @@ The decision has three parts:
   cancellation and returning `ctx.Err()` without reading. Range requests charge only
   bytes actually read after `Seek`; short/EOF reads may over-reserve at most one
   quantum. Reads never fail or silently bypass because of the limit.
-- **Observation.** The limiter keeps atomics for admitted bytes, throttled reads,
-  cumulative wait time, and current waiters, plus the configured limit. They are
-  exposed as `/api/stats.disk_read` and pre-registered Prometheus
+- **Observation.** The limiter keeps atomics for admitted bytes, reads that had to
+  wait, cumulative wait time, and current waiters, plus the configured limit. They
+  are exposed as `/api/stats.disk_read` and pre-registered Prometheus
   `cached_disk_read_*` series refreshed from one limiter snapshot per scrape, and
-  the bundled Grafana dashboard has limit/throughput and throttling panels. Startup
+  the bundled Grafana dashboard has limit/throughput and pacing panels. Startup
   logs the effective limit and `/api/config` dumps it.
 
 Consequences: default `0` leaves serving, tests, and the timing-free replay
