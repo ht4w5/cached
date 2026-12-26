@@ -365,8 +365,8 @@ func (a *Admin) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 // handleStats snapshots the counters (/api/stats): serving decisions
 // and hit ratio, bytes served from cache and disk, the memory
-// accounting, fills by mode, the rule-decision counters, and the
-// per-decision latency summary.
+// accounting, fills by mode, the rule-decision counters, restart
+// prefill observation, and the per-decision latency summary.
 func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 	st := a.cache.Stats()
 
@@ -409,6 +409,17 @@ func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
 		AdmissionGated:     st.AdmissionGated,
 		ReservationRefused: st.ReservationRefusals,
 
+		Prefill: prefillStatsJSON{
+			Active:     st.PrefillActive,
+			Total:      st.PrefillTotal,
+			Remaining:  st.PrefillRemaining,
+			Loaded:     st.PrefillLoaded,
+			Bytes:      st.PrefillBytes,
+			Skipped:    st.PrefillSkipped,
+			Failed:     st.PrefillFailed,
+			SaveErrors: st.EntryListSaveErrors,
+		},
+
 		Latency: a.metrics.LatencySummary(),
 	})
 }
@@ -445,7 +456,25 @@ type statsJSON struct {
 	// binding constraint).
 	ReservationRefused int64 `json:"reservation_refused"`
 
+	// Prefill reports restart warm-up observation: whether the background
+	// pass is active, its list size/remaining keys, and loaded/skipped/
+	// failed/save-error counters. All zero with active=false when the
+	// entry list is disabled.
+	Prefill prefillStatsJSON `json:"prefill"`
+
 	Latency map[string]LatencyStat `json:"latency"`
+}
+
+// prefillStatsJSON is the nested /api/stats prefill object.
+type prefillStatsJSON struct {
+	Active     bool  `json:"active"`
+	Total      int64 `json:"total"`
+	Remaining  int64 `json:"remaining"`
+	Loaded     int64 `json:"loaded"`
+	Bytes      int64 `json:"bytes"`
+	Skipped    int64 `json:"skipped"`
+	Failed     int64 `json:"failed"`
+	SaveErrors int64 `json:"save_errors"`
 }
 
 type bytesServedJSON struct {
@@ -544,6 +573,11 @@ type cacheJSON struct {
 	ReconcileInterval string `json:"reconcile_interval"`
 	IntegrityCheck    bool   `json:"integrity_check"`
 	IntegrityInterval string `json:"integrity_interval"`
+
+	// Restart prefill / entry-list persistence.
+	EntryListPath      string `json:"entry_list_path"`
+	EntryListInterval  string `json:"entry_list_interval"`
+	PrefillBytesPerSec int64  `json:"prefill_bytes_per_sec"`
 }
 
 type logJSON struct {
@@ -612,6 +646,10 @@ func (a *Admin) configDump() configJSON {
 			ReconcileInterval: cfg.Cache.ReconcileInterval.String(),
 			IntegrityCheck:    cfg.Cache.IntegrityCheck,
 			IntegrityInterval: cfg.Cache.IntegrityInterval.String(),
+
+			EntryListPath:      cfg.Cache.EntryListPath,
+			EntryListInterval:  cfg.Cache.EntryListInterval.String(),
+			PrefillBytesPerSec: cfg.Cache.PrefillBytesPerSec,
 		},
 		Log: logJSON{
 			Level:  cfg.Log.Level,

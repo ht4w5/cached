@@ -139,6 +139,16 @@ type Cache struct {
 	// evicts; surfaced through Stats for the metrics slice.
 	reconcileDrifts   atomic.Int64
 	integrityFailures atomic.Int64
+
+	// Restart prefill observation and entry-list save failures.
+	prefillActive       atomic.Bool
+	prefillTotal        atomic.Int64
+	prefillRemaining    atomic.Int64
+	prefillLoaded       atomic.Int64
+	prefillBytes        atomic.Int64
+	prefillSkipped      atomic.Int64
+	prefillFailed       atomic.Int64
+	entryListSaveErrors atomic.Int64
 }
 
 // compile-time interface check.
@@ -225,7 +235,7 @@ func (c *Cache) Evict(key string) bool {
 // reserve-before-read: stat, atomically reserve the accounted bytes,
 // read at most the reserved size, and only then store.
 func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
-	return c.fill(key, f, false)
+	return c.fill(key, f, fillNormal)
 }
 
 // FillAlways is Fill with the retention admission test waived: a
@@ -236,34 +246,65 @@ func (c *Cache) Fill(key string, f domain.File) (*domain.Entry, bool, error) {
 // The optional reservation-budget safety net also binds: a candidate
 // it refuses reports domain.ErrReservationRefused and is not stored.
 func (c *Cache) FillAlways(key string, f domain.File) (*domain.Entry, bool, error) {
-	return c.fill(key, f, true)
+	return c.fill(key, f, fillForced)
 }
 
-// fill is the shared reserve-before-read pipeline. With force, the
+// Prefill restores one origin file without counting as user traffic:
+// admission/sketch and the min-access gate are bypassed, an existing
+// key is left untouched without reading f, and a refused reservation
+// reports not stored without incrementing serving refusal counters.
+// The reserve-before-read pipeline, hard cap, reservation budget, and
+// commit path are unchanged.
+func (c *Cache) Prefill(key string, f domain.File) (*domain.Entry, bool, error) {
+	return c.fill(key, f, fillPrefill)
+}
+
+// fillAdmission selects how fill interacts with the retention admission
+// test and serving counters.
+type fillAdmission uint8
+
+const (
+	fillNormal  fillAdmission = iota // normal miss fill
+	fillForced                       // cache: always forced admission
+	fillPrefill                      // restart prefill: not user traffic
+)
+
+// fill is the shared reserve-before-read pipeline. With fillForced, the
 // admission verdict is waived but the access is still recorded, and a
 // reservation that cannot fit reports the cap refusal for the caller
-// to stream and warn (the cap is never overridable). A reservation
-// refused by the optional reservation budget reports
-// domain.ErrReservationRefused when forced, and is a silent not-stored
-// result otherwise.
-func (c *Cache) fill(key string, f domain.File, force bool) (*domain.Entry, bool, error) {
+// to stream and warn (the cap is never overridable). With fillPrefill,
+// admission is skipped entirely (no sketch access), an already stored
+// key is left alone before reading, and refusals are silent not-stored
+// results that do not move serving counters. A reservation refused by
+// the optional reservation budget reports domain.ErrReservationRefused
+// when forced, and is a silent not-stored result otherwise.
+func (c *Cache) fill(key string, f domain.File, mode fillAdmission) (*domain.Entry, bool, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, false, fmt.Errorf("stat origin for fill %s: %w", key, err)
 	}
 	s := c.shard(key)
 	need := accountedBytes(key, st.Size)
-	s.mu.Lock()
-	admitted := s.policy.Admit(key, need) // records the access; the verdict binds only on the normal path
-	s.mu.Unlock()
-	if !admitted && !force {
-		return nil, false, nil // retention policy rejected the candidate
+	if mode == fillPrefill {
+		s.mu.Lock()
+		_, exists := s.entries[key]
+		s.mu.Unlock()
+		if exists {
+			return nil, false, nil // already filled (e.g. by a concurrent request): leave untouched
+		}
+	} else {
+		s.mu.Lock()
+		admitted := s.policy.Admit(key, need) // records the access; the verdict binds only on the normal path
+		s.mu.Unlock()
+		if !admitted && mode != fillForced {
+			return nil, false, nil // retention policy rejected the candidate
+		}
 	}
 	if res := s.reserve(need); res != reserveOK {
-		if res == reserveBudgetRefused {
+		if mode != fillPrefill && res == reserveBudgetRefused {
 			c.reservationRefusals.Add(1)
 		}
-		if force {
+		if mode == fillForced {
 			if res == reserveBudgetRefused {
 				return nil, false, fmt.Errorf("%w: forced fill of %s needs %d accounted bytes against the reservation budget", domain.ErrReservationRefused, key, need)
 			}
@@ -369,6 +410,49 @@ func (c *Cache) RecordAdmissionGated() {
 	c.admissionGated.Add(1)
 }
 
+// RecordPrefillStart begins one prefill pass with total keys.
+func (c *Cache) RecordPrefillStart(total int) {
+	if total < 0 {
+		total = 0
+	}
+	c.prefillActive.Store(true)
+	c.prefillTotal.Store(int64(total))
+	c.prefillRemaining.Store(int64(total))
+}
+
+// RecordPrefillResult records one processed key's outcome and
+// decrements remaining (never below zero).
+func (c *Cache) RecordPrefillResult(kind domain.PrefillResult, bytes int64) {
+	for {
+		cur := c.prefillRemaining.Load()
+		if cur <= 0 || c.prefillRemaining.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
+	switch kind {
+	case domain.PrefillLoadedResult:
+		c.prefillLoaded.Add(1)
+		if bytes > 0 {
+			c.prefillBytes.Add(bytes)
+		}
+	case domain.PrefillSkippedResult:
+		c.prefillSkipped.Add(1)
+	case domain.PrefillFailedResult:
+		c.prefillFailed.Add(1)
+	}
+}
+
+// RecordPrefillStop marks the prefill pass inactive, leaving remaining
+// as-is so an interrupted pass stays visible (remaining > 0).
+func (c *Cache) RecordPrefillStop() {
+	c.prefillActive.Store(false)
+}
+
+// RecordEntryListSaveError counts one failed entry-list snapshot save.
+func (c *Cache) RecordEntryListSaveError() {
+	c.entryListSaveErrors.Add(1)
+}
+
 // Stats snapshots the counters.
 func (c *Cache) Stats() domain.Stats {
 	st := domain.Stats{
@@ -391,6 +475,15 @@ func (c *Cache) Stats() domain.Stats {
 
 		ReconcileDrifts:   c.reconcileDrifts.Load(),
 		IntegrityFailures: c.integrityFailures.Load(),
+
+		PrefillActive:       c.prefillActive.Load(),
+		PrefillTotal:        c.prefillTotal.Load(),
+		PrefillRemaining:    c.prefillRemaining.Load(),
+		PrefillLoaded:       c.prefillLoaded.Load(),
+		PrefillBytes:        c.prefillBytes.Load(),
+		PrefillSkipped:      c.prefillSkipped.Load(),
+		PrefillFailed:       c.prefillFailed.Load(),
+		EntryListSaveErrors: c.entryListSaveErrors.Load(),
 	}
 	for _, s := range c.shards {
 		s.mu.Lock()
@@ -443,6 +536,25 @@ func (c *Cache) Usage() []domain.ShardUsage {
 		s.mu.Unlock()
 	}
 	return usage
+}
+
+// PrefillKeys snapshots stored origin-file keys in retention eviction
+// order, least valuable first. Synthetic listing keys are omitted —
+// listings regenerate from their directory's mtime. Shard groups appear
+// in shard order; shards evict independently, so relative priority across
+// shards is irrelevant.
+func (c *Cache) PrefillKeys() []string {
+	var keys []string
+	for _, s := range c.shards {
+		s.mu.Lock()
+		for _, key := range s.policy.KeysInEvictionOrder() {
+			if !domain.IsListingKey(key) {
+				keys = append(keys, key)
+			}
+		}
+		s.mu.Unlock()
+	}
+	return keys
 }
 
 // Flush drops every stored entry (the admin API's /api/flush, ticket

@@ -102,6 +102,17 @@ const (
 	// checksums).
 	DefaultCacheIntegrityInterval = 10 * time.Minute
 
+	// DefaultCacheEntryListPath disables the persisted entry list by
+	// default (empty path): restarts stay cold unless an operator opts in.
+	DefaultCacheEntryListPath = ""
+	// DefaultCacheEntryListInterval disables periodic entry-list
+	// snapshots by default; graceful shutdown still saves the final list.
+	DefaultCacheEntryListInterval time.Duration = 0
+	// DefaultCachePrefillBytesPerSec caps restart prefill origin reads
+	// at 64MiB/s by default so warm-up cannot overwhelm the disk. Zero
+	// disables the rate limit.
+	DefaultCachePrefillBytesPerSec int64 = 64 << 20
+
 	// DefaultAutoindexMode is the autoindex default: html keeps the
 	// listings a mirror converting from nginx `autoindex on` had
 	// (ticket 08).
@@ -294,6 +305,22 @@ type Cache struct {
 	// cache every minute would burn CPU. Zero disables the
 	// verification sweep. Meaningful only with IntegrityCheck.
 	IntegrityInterval time.Duration
+
+	// EntryListPath is the file where the ordered list of cached
+	// origin-file keys is saved on graceful shutdown and loaded on
+	// startup to warm the cache. Empty disables the feature (cold
+	// restart, the default).
+	EntryListPath string
+
+	// EntryListInterval enables periodic atomic snapshots of the entry
+	// list; zero disables them (graceful shutdown still saves the final
+	// list). Meaningful only with EntryListPath.
+	EntryListInterval time.Duration
+
+	// PrefillBytesPerSec caps the aggregate origin read rate during
+	// restart prefill (bytes per second); zero disables pacing. Normal
+	// request fills and loaders are never rate-limited.
+	PrefillBytesPerSec int64
 }
 
 // Autoindex mirrors the YAML `autoindex` section (ticket 08): the
@@ -461,6 +488,11 @@ type cacheFile struct {
 	IntegrityCheck    *bool  `yaml:"integrity_check"`
 	IntegrityInterval scalar `yaml:"integrity_interval"`
 
+	// Restart prefill / entry-list persistence.
+	EntryListPath      scalar `yaml:"entry_list_path"`
+	EntryListInterval  scalar `yaml:"entry_list_interval"`
+	PrefillBytesPerSec scalar `yaml:"prefill_bytes_per_sec"`
+
 	// Later holds every unrecognized cache key, raw and unused until
 	// its slice types it.
 	Later map[string]any `yaml:",inline"`
@@ -616,6 +648,10 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 		ReconcileInterval: DefaultCacheReconcileInterval,
 		IntegrityCheck:    DefaultCacheIntegrityCheck,
 		IntegrityInterval: DefaultCacheIntegrityInterval,
+
+		EntryListPath:      DefaultCacheEntryListPath,
+		EntryListInterval:  DefaultCacheEntryListInterval,
+		PrefillBytesPerSec: DefaultCachePrefillBytesPerSec,
 	}
 	if file.Cache.MaxSize != "" {
 		n, err := parseCacheSize("cache.max_size", string(file.Cache.MaxSize))
@@ -731,6 +767,19 @@ func resolve(file *fileConfig, cli CLI) (*Config, error) {
 	if err := applyDuration("cache.integrity_interval", file.Cache.IntegrityInterval, &cfg.Cache.IntegrityInterval); err != nil {
 		return nil, err
 	}
+	if file.Cache.EntryListPath != "" {
+		cfg.Cache.EntryListPath = strings.TrimSpace(string(file.Cache.EntryListPath))
+	}
+	if err := applyDuration("cache.entry_list_interval", file.Cache.EntryListInterval, &cfg.Cache.EntryListInterval); err != nil {
+		return nil, err
+	}
+	if file.Cache.PrefillBytesPerSec != "" {
+		n, err := ParseSize(string(file.Cache.PrefillBytesPerSec))
+		if err != nil {
+			return nil, fmt.Errorf("cache.prefill_bytes_per_sec: %w", err)
+		}
+		cfg.Cache.PrefillBytesPerSec = n
+	}
 	if cli.CacheSize != "" { // the flag wins over the file and the default
 		n, err := parseCacheSize("--cache-size", cli.CacheSize)
 		if err != nil {
@@ -773,6 +822,11 @@ func EffectiveMaxEntryBytes(maxSize int64, shards int) int64 {
 // both warnings are emitted independently because their fixes differ.
 func cacheCouplingWarnings(c Cache) []string {
 	var warnings []string
+	if c.EntryListInterval > 0 && c.EntryListPath == "" {
+		warnings = append(warnings, fmt.Sprintf(
+			"cache.entry_list_interval (%s) has no effect because cache.entry_list_path is empty (entry list persistence/prefill is disabled): set cache.entry_list_path or remove the interval",
+			c.EntryListInterval))
+	}
 	quota := memorycache.ShardQuota(c.MaxSize, c.Shards)
 	limit := EffectiveMaxEntryBytes(c.MaxSize, c.Shards)
 	if c.MaxEntrySize > limit {

@@ -60,6 +60,13 @@ type Evictor interface {
 	// retention segment (window, probation, protected) the admin dump
 	// shows. Must be called under the owning shard's lock.
 	Segment(e *Entry) Segment
+
+	// KeysInEvictionOrder returns the tracked entry keys in the order
+	// Victim would yield them, least valuable first (window tail→front,
+	// then probation, then protected). Used by the entry-list snapshot
+	// so a restart prefills in retention priority order. Must be called
+	// under the owning shard's lock.
+	KeysInEvictionOrder() []string
 }
 
 // Policy is one shard's retention brain: admission plus the eviction

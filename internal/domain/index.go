@@ -4,6 +4,8 @@
 
 package domain
 
+import "strings"
+
 // IndexMode is how directory requests are answered (autoindex.mode):
 // a human HTML listing, JSON byte-compatible with nginx's
 // autoindex_format json, or 404. One mode for the whole server — a
@@ -23,8 +25,16 @@ const (
 	IndexOff IndexMode = "off"
 )
 
+// listingKeyPrefix is the NUL-prefixed synthetic namespace for
+// generated directory listings. NUL cannot occur in an origin file
+// name, so listings never collide with file entries.
+const listingKeyPrefix = "\x00index:"
+
 // ListingKey is the synthetic cache key under which the generated
-// listing of the root-relative directory name is stored. The NUL
-// prefix cannot occur in an origin file name, so listings never
-// collide with file entries.
-func ListingKey(name string) string { return "\x00index:" + name }
+// listing of the root-relative directory name is stored.
+func ListingKey(name string) string { return listingKeyPrefix + name }
+
+// IsListingKey reports whether key names a synthetic generated listing
+// rather than an origin file. The entry list/prefill path persists
+// origin files only: listings regenerate from their directory's mtime.
+func IsListingKey(key string) bool { return strings.HasPrefix(key, listingKeyPrefix) }

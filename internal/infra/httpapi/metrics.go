@@ -106,6 +106,15 @@ type Metrics struct {
 	admissionGated     *metrics.Counter // fixed-window minimum-access gate bypasses
 	reservationRefused *metrics.Counter // reservation-budget safety-net refusals
 
+	// Restart prefill observation (entry list): counters refreshed from
+	// the same Stats snapshot; the active/keys/remaining gauges read the
+	// stashed snapshot via snapGauge.
+	prefillLoaded       *metrics.Counter
+	prefillBytes        *metrics.Counter
+	prefillSkipped      *metrics.Counter
+	prefillFailed       *metrics.Counter
+	entryListSaveErrors *metrics.Counter
+
 	// snap is the snapshot the scrape-time gauges read.
 	snap atomic.Pointer[metricSnapshot]
 }
@@ -155,6 +164,17 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 	m.set.NewGauge("cached_entries", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.Entries) }))
 	m.set.NewGauge("cached_accounted_bytes", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.AccountedBytes) }))
 	m.set.NewGauge("cached_reserved_bytes", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.ReservedBytes) }))
+
+	// Restart prefill gauges: state, list size, and keys not yet
+	// processed, from the same one-snapshot-per-scrape stash.
+	m.set.NewGauge("cached_prefill_active", m.snapGauge(func(s *metricSnapshot) float64 {
+		if s.stats.PrefillActive {
+			return 1
+		}
+		return 0
+	}))
+	m.set.NewGauge("cached_prefill_keys", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.PrefillTotal) }))
+	m.set.NewGauge("cached_prefill_remaining", m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.stats.PrefillRemaining) }))
 	for i := range cache.Usage() { // the shard count is fixed at construction
 		m.set.NewGauge(fmt.Sprintf("cached_shard_accounted_bytes{shard=\"%d\"}", i),
 			m.snapGauge(func(s *metricSnapshot) float64 { return float64(s.usage[i].Accounted) }))
@@ -182,6 +202,14 @@ func NewMetrics(cache *memorycache.Cache) *Metrics {
 	// as every other scrape-time series.
 	m.reconcileDrift = m.set.NewCounter("cached_reconcile_drift_total")
 	m.integrityFailed = m.set.NewCounter("cached_integrity_failures_total")
+
+	// Restart prefill and entry-list save observation, pre-registered at
+	// zero and refreshed from the same Stats snapshot.
+	m.prefillLoaded = m.set.NewCounter("cached_prefill_loaded_total")
+	m.prefillBytes = m.set.NewCounter("cached_prefill_bytes_total")
+	m.prefillSkipped = m.set.NewCounter("cached_prefill_skipped_total")
+	m.prefillFailed = m.set.NewCounter("cached_prefill_failed_total")
+	m.entryListSaveErrors = m.set.NewCounter("cached_entry_list_save_errors_total")
 
 	return m
 }
@@ -261,6 +289,13 @@ func (m *Metrics) refresh() {
 	// else — the cache's atomics stay the single source of truth.
 	m.reconcileDrift.Set(uint64(st.ReconcileDrifts))
 	m.integrityFailed.Set(uint64(st.IntegrityFailures))
+
+	// Restart prefill / entry-list save counters, same snapshot.
+	m.prefillLoaded.Set(uint64(st.PrefillLoaded))
+	m.prefillBytes.Set(uint64(st.PrefillBytes))
+	m.prefillSkipped.Set(uint64(st.PrefillSkipped))
+	m.prefillFailed.Set(uint64(st.PrefillFailed))
+	m.entryListSaveErrors.Set(uint64(st.EntryListSaveErrors))
 }
 
 // WriteExposition refreshes the scrape-time series from one snapshot

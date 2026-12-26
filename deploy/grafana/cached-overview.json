@@ -1,7 +1,7 @@
 {
   "uid": "cached-overview",
   "title": "cached — Cache Overview",
-  "description": "Operational dashboard for cached's Prometheus /metrics endpoint: serving decisions, latency, byte sources, fills, rule decisions, reservation-budget refusals, memory accounting, per-shard skew, and sweep findings.",
+  "description": "Operational dashboard for cached's Prometheus /metrics endpoint: serving decisions, latency, byte sources, fills, rule decisions, reservation-budget refusals, restart prefill state/progress/outcomes and entry-list save errors, memory accounting, per-shard skew, and sweep findings.",
   "tags": ["cached", "cache", "prometheus"],
   "timezone": "browser",
   "schemaVersion": 41,
@@ -1049,11 +1049,256 @@
       }
     },
     {
+      "id": 29,
+      "type": "stat",
+      "title": "Prefill active",
+      "description": "Restart prefill state: running while the persisted entry list is being warmed from the origin; idle otherwise.",
+      "gridPos": { "x": 0, "y": 61, "w": 6, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(cached_prefill_active{job=~\"$job\"})",
+          "legendFormat": "Prefill active"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }, { "color": "green", "value": 1 }]
+          },
+          "mappings": [{"type": "value", "options": {"0": {"text": "idle"}, "1": {"text": "running"}}}]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 30,
+      "type": "stat",
+      "title": "Prefill remaining keys",
+      "description": "Keys from the persisted entry list not yet processed by the current prefill pass. Zero when complete; stays non-zero if prefill was interrupted.",
+      "gridPos": { "x": 6, "y": 61, "w": 6, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(cached_prefill_remaining{job=~\"$job\"})",
+          "legendFormat": "Prefill remaining keys"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 31,
+      "type": "stat",
+      "title": "Prefill restored bytes (total)",
+      "description": "Body bytes restored into the cache by restart prefill (process lifetime).",
+      "gridPos": { "x": 12, "y": 61, "w": 6, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(cached_prefill_bytes_total{job=~\"$job\"})",
+          "legendFormat": "Prefill restored bytes (total)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 32,
+      "type": "stat",
+      "title": "Entry-list save errors (total)",
+      "description": "Failed atomic entry-list snapshot saves (periodic or final). Non-zero means the persisted list is stale; inspect logs.",
+      "gridPos": { "x": 18, "y": 61, "w": 6, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(cached_entry_list_save_errors_total{job=~\"$job\"})",
+          "legendFormat": "Entry-list save errors (total)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }]
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      }
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Prefill progress (keys)",
+      "description": "Persisted entry-list size, keys remaining in the current prefill pass, and cumulative loaded keys.",
+      "gridPos": { "x": 0, "y": 69, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(cached_prefill_keys{job=~\"$job\"})",
+          "legendFormat": "total keys"
+        },
+        {
+          "refId": "B",
+          "expr": "max(cached_prefill_remaining{job=~\"$job\"})",
+          "legendFormat": "remaining keys"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(cached_prefill_loaded_total{job=~\"$job\"})",
+          "legendFormat": "loaded keys"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": { "mode": "none", "group": "A" }
+          },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": ["mean", "max", "lastNotNull"]
+        },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      }
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "Prefill outcomes rate",
+      "description": "Per-second prefill outcomes from the persisted list: loaded, skipped (policy/missing/not stored), failed, and entry-list save errors.",
+      "gridPos": { "x": 12, "y": 69, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(cached_prefill_loaded_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "loaded/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(cached_prefill_skipped_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "skipped/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(cached_prefill_failed_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "failed/s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(cached_entry_list_save_errors_total{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "save errors/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": { "mode": "none", "group": "A" }
+          },
+          "color": { "mode": "palette-classic" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": ["mean", "max", "lastNotNull"]
+        },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      }
+    },
+    {
       "id": 28,
       "type": "table",
       "title": "Build info",
       "description": "Identity of the scraped cached instance from cached_build_info.",
-      "gridPos": { "x": 0, "y": 61, "w": 24, "h": 5 },
+      "gridPos": { "x": 0, "y": 77, "w": 24, "h": 5 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         {

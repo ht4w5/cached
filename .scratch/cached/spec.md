@@ -190,8 +190,10 @@ request latency by decision. Deployed via docker compose with a three-layer memo
 - **Memory scheme in deployment**: three layers — `cache.max_size` (in-process hard accounting cap) <
   `GOMEMLIMIT` (Go GC soft limit, cap + ~2GiB) < container memory limit (cgroup OOM boundary).
   GOMEMLIMIT is soft (GC may overshoot up to 50%), hence layer 3 exists.
-- **Cache lifecycle**: memory-only, cold on restart (no warm-up persistence). Config/rule changes are
-  restart-only in v1.
+- **Cache lifecycle**: memory-only by default, cold on restart; an optional entry-list path
+  (`cache.entry_list_path`) persists origin-file keys only (atomic, priority ordered) and prefills
+  them from the origin in the background on restart, rate-limited and respecting current rules/cap.
+  Config/rule changes are restart-only in v1.
 - **Dependencies**: spf13/pflag, rs/zerolog, go.yaml.in/yaml/v4, golang.org/x/sync/singleflight,
   VictoriaMetrics/metrics; stdlib `net/http` (h2c, ServeContent), `os.Root`, `regexp`/`path.Match`,
   `hash/crc32` (Castagnoli).
@@ -223,7 +225,8 @@ request latency by decision. Deployed via docker compose with a three-layer memo
 
 ## Out of Scope
 
-- Warm-up persistence or hint files after restart (cold start is accepted).
+- Persisting cache bytes or per-entry stats/priority snapshots to disk (the opt-in entry list
+  persists keys only; cold start remains the default).
 - A systemd unit (docker compose is the reference deployment).
 - Admin authentication/tokens (documented stance; revisit if the network isn't private).
 - Config/rule hot reload (SIGHUP or API) — restart-only in v1.

@@ -18,6 +18,7 @@ import (
 	"github.com/ht4w5/cached/internal/app"
 	"github.com/ht4w5/cached/internal/identity"
 	"github.com/ht4w5/cached/internal/infra/config"
+	"github.com/ht4w5/cached/internal/infra/entrylist"
 	"github.com/ht4w5/cached/internal/infra/fsorigin"
 	"github.com/ht4w5/cached/internal/infra/httpapi"
 	"github.com/ht4w5/cached/internal/infra/logging"
@@ -169,6 +170,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// files, with their rules matched as path_type: dir.
 	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
 
+	// Optional restart warm-up (entry list): enabled only when a path is
+	// configured. The store persists only origin-file keys; the runtime
+	// loads and prefills them in the background while serving normally.
+	var entryList *app.EntryList
+	if cfg.Cache.EntryListPath != "" {
+		entryList = app.NewEntryList(files, entrylist.New(cfg.Cache.EntryListPath), app.EntryListOptions{
+			Path:               cfg.Cache.EntryListPath,
+			Interval:           cfg.Cache.EntryListInterval,
+			PrefillBytesPerSec: cfg.Cache.PrefillBytesPerSec,
+		}, log)
+	}
+
 	// The process metrics (ticket 09): the middleware wrapping the
 	// main handler records each completed request's latency by
 	// decision; the admin listener's /metrics exposes it with the
@@ -223,6 +236,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		IntegrityInterval: cfg.Cache.IntegrityInterval,
 	}).Start(ctx)
 
+	// Start the background prefill before serving; it never blocks
+	// listening/readiness and is canceled with ctx on shutdown.
+	var stopEntryList func()
+	if entryList != nil {
+		stopEntryList = entryList.Start(ctx)
+	}
+
 	// Stop background loaders after the HTTP servers have drained:
 	// request goroutines are the only spawners, so no new fill can
 	// start from here, and every in-flight one is cancelled (the spec's
@@ -233,11 +253,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	if err := app.Run(ctx, log, srv, app.RunOptions{ShutdownTimeout: cfg.HTTP.ShutdownTimeout}); err != nil {
 		log.Error().Err(err).Msg("startup failed")
+		if stopEntryList != nil {
+			stopEntryList()
+		}
 		stopSweeps()
 		stopLoaders()
 		return 1
 	}
+	if stopEntryList != nil {
+		stopEntryList()
+	}
 	stopSweeps()
 	stopLoaders()
+	if entryList != nil {
+		// Final snapshot after the servers drained and loaders/prefill
+		// stopped: the cache state is stable. Errors are logged inside
+		// SaveFinal; a prefill interrupted mid-pass skips the save so
+		// the previous list is preserved.
+		_ = entryList.SaveFinal()
+	}
 	return 0
 }

@@ -344,6 +344,23 @@ func (p *wtinylfu) Segment(e *domain.Entry) domain.Segment {
 	}
 }
 
+// KeysInEvictionOrder returns every tracked key in the order Victim
+// would yield them, least valuable first: window tail→front, then
+// probation tail→front, then protected tail→front. It is a snapshot
+// for the entry-list persistence order.
+func (p *wtinylfu) KeysInEvictionOrder() []string {
+	keys := make([]string, 0, len(p.nodes))
+	appendList := func(l *list.List) {
+		for el := l.Back(); el != nil; el = el.Prev() {
+			keys = append(keys, el.Value.(*domain.Entry).Key)
+		}
+	}
+	appendList(p.window)
+	appendList(p.probation)
+	appendList(p.protected)
+	return keys
+}
+
 // mainTail is the main space's own eviction candidate: the probation
 // tail, or the protected tail when probation is empty.
 func (p *wtinylfu) mainTail() *domain.Entry {

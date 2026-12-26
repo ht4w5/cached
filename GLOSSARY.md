@@ -76,6 +76,10 @@ _Avoid_: "quota" (that is the shard's whole byte cap), "reservation cap"
 A generated directory index (autoindex, html or json) stored as an entry and revalidated on the directory's mtime.
 _Avoid_: "autoindex entry", "index page" as if separate concepts — there is one concept.
 
+**Entry list**:
+The persisted, ordered list of cached origin-file keys (no bytes, metadata, or stats): least valuable first from retention eviction order, saved atomically on graceful shutdown (and optionally periodically), loaded on startup to warm the cache. Synthetic listing keys are excluded.
+_Avoid_: "manifest", "hint file", "cache dump"
+
 ### Filling
 
 **Fill**:
@@ -85,6 +89,10 @@ _Avoid_: "fetch", "prefetch"
 **Loader**:
 The background task of an async fill; concurrent requests for the same path stream independently and share at most one loader.
 _Avoid_: "worker", "job"
+
+**Prefill**:
+The background, byte-rate-limited startup load of Entry list paths from the origin back into the cache. Not user traffic: it bypasses admission/gate/sketch bookkeeping, respects current rules and the hard cap, and reports dedicated observation counters.
+_Avoid_: "preload", "restore" (bytes are re-read from the origin, not loaded from disk)
 
 ### Origin
 

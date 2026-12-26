@@ -73,6 +73,10 @@ func wantDefaults() Config {
 			ReconcileInterval: time.Minute,
 			IntegrityCheck:    false,
 			IntegrityInterval: 10 * time.Minute,
+
+			EntryListPath:      DefaultCacheEntryListPath,
+			EntryListInterval:  DefaultCacheEntryListInterval,
+			PrefillBytesPerSec: DefaultCachePrefillBytesPerSec,
 		},
 	}
 }
@@ -1676,6 +1680,89 @@ func TestLoadMinAccessesAndAccessWindowValidation(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error = %q, want naming %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadEntryListAndPrefillSettings(t *testing.T) {
+	path := writeConfig(t, `
+cache:
+  max_size: 40GiB
+  entry_list_path: "  /var/lib/cached/entries.jsonl  "
+  entry_list_interval: 30s
+  prefill_bytes_per_sec: 8MiB
+`)
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := cfg.Cache.EntryListPath, "/var/lib/cached/entries.jsonl"; got != want {
+		t.Errorf("entry_list_path = %q, want trimmed %q", got, want)
+	}
+	if got, want := cfg.Cache.EntryListInterval, 30*time.Second; got != want {
+		t.Errorf("entry_list_interval = %v, want %v", got, want)
+	}
+	if got, want := cfg.Cache.PrefillBytesPerSec, int64(8<<20); got != want {
+		t.Errorf("prefill_bytes_per_sec = %d, want %d", got, want)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none when entry_list_path is set", cfg.Warnings)
+	}
+}
+
+func TestLoadPrefillRateZeroDisablesPacing(t *testing.T) {
+	path := writeConfig(t, "cache:\n  prefill_bytes_per_sec: 0\n")
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.PrefillBytesPerSec != 0 {
+		t.Errorf("prefill_bytes_per_sec = %d, want 0 (pacing disabled)", cfg.Cache.PrefillBytesPerSec)
+	}
+}
+
+func TestLoadEntryListIntervalWarningWhenPathEmpty(t *testing.T) {
+	path := writeConfig(t, "cache:\n  max_size: 40GiB\n  entry_list_interval: 15s\n")
+	cfg, err := Load(path, CLI{Root: "/srv/mirror"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Cache.EntryListInterval != 15*time.Second {
+		t.Errorf("entry_list_interval = %v, want 15s", cfg.Cache.EntryListInterval)
+	}
+	if cfg.Cache.EntryListPath != "" {
+		t.Errorf("entry_list_path = %q, want empty default", cfg.Cache.EntryListPath)
+	}
+	if len(cfg.Warnings) != 1 {
+		t.Fatalf("warnings = %v, want exactly one entry_list_interval coupling warning", cfg.Warnings)
+	}
+	w := cfg.Warnings[0]
+	for _, want := range []string{"cache.entry_list_interval", "cache.entry_list_path", "no effect"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warning = %q, want mentioning %q", w, want)
+		}
+	}
+}
+
+func TestLoadEntryListValidationErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		yaml string
+		key  string
+	}{
+		{"negative interval", "cache:\n  entry_list_interval: -1s\n", "cache.entry_list_interval"},
+		{"garbage interval", "cache:\n  entry_list_interval: often\n", "cache.entry_list_interval"},
+		{"negative prefill rate", "cache:\n  prefill_bytes_per_sec: -1\n", "cache.prefill_bytes_per_sec"},
+		{"garbage prefill rate", "cache:\n  prefill_bytes_per_sec: fast\n", "cache.prefill_bytes_per_sec"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tt.yaml), CLI{Root: "/srv/mirror"})
+			if err == nil {
+				t.Fatal("Load succeeded, want error")
+			}
+			if !strings.Contains(err.Error(), tt.key) {
+				t.Errorf("error = %q, want naming %q", err, tt.key)
 			}
 		})
 	}

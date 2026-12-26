@@ -114,11 +114,12 @@ no authentication.
 Every shipped knob is documented with its default in
 [config.example.yaml](config.example.yaml) — server (TCP or `unix:` listen), http
 (timeouts, h2c), admin, autoindex mode, the cache (hard cap, admission cutoffs,
-W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps), the ordered
-`rules[]` list, and logging. Start a deployment file from it. Values parse the human
-forms: sizes `40GiB`, durations `30s`, socket modes `0660`. Invalid values and invalid
-rules abort startup naming the offending key — `--check-config` exercises that whole
-path without serving.
+W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps, and the
+optional entry-list/prefill warm-up), the ordered `rules[]` list, and logging.
+Start a deployment file from it. Values parse the human forms: sizes `40GiB`,
+durations `30s`, socket modes `0660`. Invalid values and invalid rules abort
+startup naming the offending key — `--check-config` exercises that whole path
+without serving.
 
 Symlinks are followed, including absolute ones, while their resolved target stays
 under `server.root` or one of `server.allowed_prefixes` (a list of absolute
@@ -134,9 +135,20 @@ commented example set in `config.example.yaml` shows each matcher and aspect; th
 semantics live in `docs/adr/0003`.
 
 Config and rule changes are restart-only in v1 — restart the process (or
-`docker compose restart cached`) to pick them up. The cache is memory-only: every
-restart empties the cache (no warm-up persistence) and it re-fills from origin.
-That is accepted by design.
+`docker compose restart cached`) to pick them up. The cache is memory-only by
+default: every restart starts cold and re-fills from origin. An operator can opt
+into restart warm-up with `cache.entry_list_path`: the service persists only the
+ordered list of cached **origin-file keys** (no bytes or entry stats), atomically
+on graceful shutdown (plus optional periodic snapshots via
+`cache.entry_list_interval`, default `0s`), and on startup prefills those paths
+from the origin in the background without blocking listening or readiness. The
+prefill read rate is capped by `cache.prefill_bytes_per_sec` (default `64MiB`/s,
+`0` disables pacing), respects current rules and the hard cap / reservation
+budget, skips missing or disallowed paths, and never counts as user traffic.
+Listings are not persisted and regenerate lazily. If a restart interrupts prefill,
+the old list is left intact instead of being overwritten with a partial subset;
+prefill progress and outcomes are visible in logs, `/api/stats` (`prefill`) and
+`/metrics` (`cached_prefill_*`). See [ADR-0007](docs/adr/0007-entry-list-prefill.md).
 
 ## Putting nginx in front
 
@@ -287,7 +299,7 @@ A second listener (`admin.listen`, TCP or `unix:` — omit the key to disable it
 ```
 GET  /healthz                  readiness: the origin root answers a stat
 GET  /metrics                  Prometheus text exposition
-GET  /api/stats                decision counters, hit ratio, byte accounting, fills, latency summary
+GET  /api/stats                decision counters, hit ratio, byte accounting, fills, prefill observation, latency summary
 GET  /api/config               every effective runtime value, compiled rules, identity included
 GET  /api/entries              retention dump: ?sort=bytes|hits|size|recent, ?limit=N (default 100)
 POST /api/refresh?path=<rel>   force revalidation — returns refreshed | refreshing | not_cached
@@ -302,8 +314,12 @@ Metrics are bounded-cardinality aggregates only (no per-file series):
 shard), `cached_evictions_total`, `cached_fills_total{mode=...}`, rule-decision
 counters, `cached_build_info{version=...,commit=...,build_date=...,dirty=...,go_version=...,platform=...}`
 (one series), `cached_admission_gated_total`, `cached_reservation_refused_total`,
-and the sweep findings
-`cached_reconcile_drift_total` / `cached_integrity_failures_total`.
+the restart-prefill series `cached_prefill_active`, `cached_prefill_keys`,
+`cached_prefill_remaining`, `cached_prefill_loaded_total`,
+`cached_prefill_bytes_total`, `cached_prefill_skipped_total`,
+`cached_prefill_failed_total`, `cached_entry_list_save_errors_total`, and the
+sweep findings `cached_reconcile_drift_total` /
+`cached_integrity_failures_total`.
 
 > **Exposure warning:** there is no authentication in v1. The design stance is a
 > private mirror VLAN. On shared hosts, bind the admin listener to loopback
@@ -342,4 +358,5 @@ backend's own responses, so the same `curl` works against the listen address dir
   structure, filling.
 - [docs/adr/](docs/adr/) — `0001` W-TinyLFU admission, `0002` reserve-before-read
   hard cap, `0003` linear first-match-wins rules, `0005` fixed-window
-  minimum-access admission gate, `0006` reservation-budget safety net.
+  minimum-access admission gate, `0006` reservation-budget safety net, `0007`
+  entry-list persistence and restart prefill.

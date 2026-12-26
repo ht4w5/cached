@@ -99,7 +99,32 @@ type Stats struct {
 	// sweep actually finds something.
 	ReconcileDrifts   int64
 	IntegrityFailures int64
+
+	// Restart prefill observation (recorded by the background entry-list
+	// prefiller, never mixed with serving counters): active/total/remaining
+	// gauges and loaded/bytes/skipped/failed counters.
+	PrefillActive    bool
+	PrefillTotal     int64
+	PrefillRemaining int64
+	PrefillLoaded    int64
+	PrefillBytes     int64
+	PrefillSkipped   int64
+	PrefillFailed    int64
+
+	// EntryListSaveErrors counts failed atomic entry-list snapshot saves.
+	EntryListSaveErrors int64
 }
+
+// PrefillResult labels one prefilled key's outcome for the observation
+// counters: stored, skipped (policy/missing/non-file/already stored/not
+// stored), or failed (origin open/read error).
+type PrefillResult string
+
+const (
+	PrefillLoadedResult  PrefillResult = "loaded"
+	PrefillSkippedResult PrefillResult = "skipped"
+	PrefillFailedResult  PrefillResult = "failed"
+)
 
 // Cache stores whole-file entries under string keys with a hard byte
 // cap: total accounted+reserved bytes stay within the configured cap at
@@ -191,6 +216,38 @@ type Cache interface {
 	// evictions. An invalidation is not a pressure eviction and does
 	// not count as one.
 	Evict(key string) bool
+
+	// PrefillKeys snapshots the stored origin-file keys in retention
+	// eviction order (least valuable first), omitting synthetic listing
+	// keys. The entry list persists this order so a restart restores
+	// the most valuable entries when the cap is smaller.
+	PrefillKeys() []string
+
+	// Prefill restores one origin file into the cache without counting
+	// as user traffic: it bypasses admission (no sketch access) and the
+	// min-access gate, skips a key that is already stored, and otherwise
+	// uses the same reserve-before-read pipeline as Fill — the hard cap
+	// and (when enabled) the per-shard reservation-budget safety net
+	// still bind. A prefill that cannot store reports (nil, false, nil)
+	// and does not increment serving fill, rule-decision, gate, or
+	// reservation-refusal counters.
+	Prefill(key string, f File) (*Entry, bool, error)
+
+	// RecordPrefillStart begins a prefill pass: active becomes true,
+	// total is the loaded key count, and remaining starts at total.
+	RecordPrefillStart(total int)
+
+	// RecordPrefillResult records one processed key's outcome and
+	// decrements remaining (floored at zero); kind loaded adds bytes to
+	// the restored-bytes counter.
+	RecordPrefillResult(kind PrefillResult, bytes int64)
+
+	// RecordPrefillStop ends the active pass (active=false); an
+	// interrupted pass leaves remaining non-zero so it stays visible.
+	RecordPrefillStop()
+
+	// RecordEntryListSaveError counts one failed entry-list snapshot save.
+	RecordEntryListSaveError()
 
 	// Stats snapshots the counters.
 	Stats() Stats

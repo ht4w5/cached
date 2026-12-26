@@ -259,6 +259,9 @@ func TestAdminConfigDumpIncludesCompiledRules(t *testing.T) {
 	f := newAdminFixture(t, `
 cache:
   max_size: 4MiB
+  entry_list_path: /var/lib/cached/entries.jsonl
+  entry_list_interval: 15s
+  prefill_bytes_per_sec: 8MiB
 admin:
   listen: 127.0.0.1:9090
 rules:
@@ -292,9 +295,12 @@ rules:
 			Listen string `json:"listen"`
 		} `json:"admin"`
 		Cache struct {
-			MaxSize     int64 `json:"max_size"`
-			SyncFillMax int64 `json:"sync_fill_max"`
-			Shards      int   `json:"shards"`
+			MaxSize            int64  `json:"max_size"`
+			SyncFillMax        int64  `json:"sync_fill_max"`
+			Shards             int    `json:"shards"`
+			EntryListPath      string `json:"entry_list_path"`
+			EntryListInterval  string `json:"entry_list_interval"`
+			PrefillBytesPerSec int64  `json:"prefill_bytes_per_sec"`
 		} `json:"cache"`
 		Log struct {
 			Level string `json:"level"`
@@ -344,6 +350,15 @@ rules:
 	}
 	if dump.Cache.Shards != 32 {
 		t.Errorf("cache.shards = %d, want the default 32", dump.Cache.Shards)
+	}
+	if dump.Cache.EntryListPath != "/var/lib/cached/entries.jsonl" {
+		t.Errorf("cache.entry_list_path = %q, want configured path", dump.Cache.EntryListPath)
+	}
+	if dump.Cache.EntryListInterval != "15s" {
+		t.Errorf("cache.entry_list_interval = %q, want 15s", dump.Cache.EntryListInterval)
+	}
+	if dump.Cache.PrefillBytesPerSec != 8<<20 {
+		t.Errorf("cache.prefill_bytes_per_sec = %d, want 8MiB", dump.Cache.PrefillBytesPerSec)
 	}
 	if dump.Log.Level != "info" {
 		t.Errorf("log.level = %q, want info", dump.Log.Level)
@@ -486,6 +501,17 @@ rules:
 
 		ReservationRefused int64 `json:"reservation_refused"`
 
+		Prefill struct {
+			Active     bool  `json:"active"`
+			Total      int64 `json:"total"`
+			Remaining  int64 `json:"remaining"`
+			Loaded     int64 `json:"loaded"`
+			Bytes      int64 `json:"bytes"`
+			Skipped    int64 `json:"skipped"`
+			Failed     int64 `json:"failed"`
+			SaveErrors int64 `json:"save_errors"`
+		} `json:"prefill"`
+
 		Latency map[string]struct {
 			Count      int64   `json:"count"`
 			AvgSeconds float64 `json:"avg_seconds"`
@@ -532,6 +558,11 @@ rules:
 	}
 	if stats.ReservationRefused != 0 {
 		t.Errorf("reservation_refused = %d, want 0 (no budget refusals)", stats.ReservationRefused)
+	}
+	if stats.Prefill.Active || stats.Prefill.Total != 0 || stats.Prefill.Remaining != 0 ||
+		stats.Prefill.Loaded != 0 || stats.Prefill.Bytes != 0 || stats.Prefill.Skipped != 0 ||
+		stats.Prefill.Failed != 0 || stats.Prefill.SaveErrors != 0 {
+		t.Errorf("prefill stats = %+v, want all zero/inactive when no prefill ran", stats.Prefill)
 	}
 
 	// The latency summary: one observation per decision, all four
@@ -591,6 +622,14 @@ rules:
 		`cached_reserved_bytes`:                                  0,
 		`cached_reconcile_drift_total`:                           0, // ticket 10's sweeps, pre-registered at zero
 		`cached_integrity_failures_total`:                        0,
+		`cached_prefill_active`:                                  0,
+		`cached_prefill_keys`:                                    0,
+		`cached_prefill_remaining`:                               0,
+		`cached_prefill_loaded_total`:                            0,
+		`cached_prefill_bytes_total`:                             0,
+		`cached_prefill_skipped_total`:                           0,
+		`cached_prefill_failed_total`:                            0,
+		`cached_entry_list_save_errors_total`:                    0,
 		buildInfo:                                                1,
 	} {
 		if got, ok := m[name]; !ok || got != want {
