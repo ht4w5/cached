@@ -2,6 +2,7 @@ package memorycache_test
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,13 +11,13 @@ import (
 )
 
 func TestPrefillStoresWithoutServingCounters(t *testing.T) {
-	// Prefill restores an entry through the reserve-before-read pipeline
+	// Prefill loads an entry through the reserve-before-read pipeline
 	// but is not user traffic: it stores bytes/metadata, leaves the
 	// sketch/admission gate alone, and does not move any serving,
 	// fill-mode, rule-decision, gate, or reservation-refusal counter.
 	const (
 		key     = "dists/Release"
-		content = "mirror metadata restored after restart"
+		content = "mirror metadata loaded by prefill after restart"
 	)
 	cache := newCache(t, 1<<20, 1)
 	f := newFakeFile(content)
@@ -137,7 +138,7 @@ func TestPrefillHonorsCapAndBudgetWithoutServingRefusalCounters(t *testing.T) {
 	}
 }
 
-func TestPrefillKeysOrdersByEvictionPriorityAndOmitsListings(t *testing.T) {
+func TestEntryListKeysOrdersByEvictionPriorityAndOmitsListings(t *testing.T) {
 	// Plain fills land in the window newest-first; the eviction-order
 	// snapshot walks the window tail→front (least valuable first).
 	// A hit moves the entry to the front, and synthetic listing keys
@@ -151,19 +152,19 @@ func TestPrefillKeysOrdersByEvictionPriorityAndOmitsListings(t *testing.T) {
 	if _, stored, err := cache.Fill(domain.ListingKey("dists/"), newFakeFile("<html>")); err != nil || !stored {
 		t.Fatalf("Fill listing: stored=%t err=%v", stored, err)
 	}
-	if got, want := cache.PrefillKeys(), []string{"a", "b", "c"}; !equalStrings(got, want) {
-		t.Fatalf("PrefillKeys = %v, want %v (oldest first, listing omitted)", got, want)
+	if got, want := cache.EntryListKeys(), []string{"a", "b", "c"}; !equalStrings(got, want) {
+		t.Fatalf("EntryListKeys = %v, want %v (oldest first, listing omitted)", got, want)
 	}
 
 	if _, ok := cache.Lookup("a"); !ok {
 		t.Fatal("Lookup a: miss, want hit")
 	}
-	if got, want := cache.PrefillKeys(), []string{"b", "c", "a"}; !equalStrings(got, want) {
-		t.Fatalf("PrefillKeys after touching a = %v, want %v", got, want)
+	if got, want := cache.EntryListKeys(), []string{"b", "c", "a"}; !equalStrings(got, want) {
+		t.Fatalf("EntryListKeys after touching a = %v, want %v", got, want)
 	}
 }
 
-func TestPrefillRestoresPriorityUnderSmallerCap(t *testing.T) {
+func TestPrefillKeepsPriorityUnderSmallerCap(t *testing.T) {
 	// The persisted order is least valuable first; replaying it into a
 	// smaller cache keeps the entries that were more valuable (inserted
 	// last survive when the cap forces evictions).
@@ -175,22 +176,22 @@ func TestPrefillRestoresPriorityUnderSmallerCap(t *testing.T) {
 			t.Fatalf("Fill %s: stored=%t err=%v", key, stored, err)
 		}
 	}
-	keys := source.PrefillKeys()
+	keys := source.EntryListKeys()
 	if want := []string{"a", "b", "c"}; !equalStrings(keys, want) {
-		t.Fatalf("source PrefillKeys = %v, want %v", keys, want)
+		t.Fatalf("source EntryListKeys = %v, want %v", keys, want)
 	}
 
-	restored := newCache(t, 2*entrySize, 1) // exactly two entries fit
+	prefilled := newCache(t, 2*entrySize, 1) // exactly two entries fit
 	for _, key := range keys {
-		if _, stored, err := restored.Prefill(key, newFakeFile(strings.Repeat("x", valueLen))); err != nil || !stored {
+		if _, stored, err := prefilled.Prefill(key, newFakeFile(strings.Repeat("x", valueLen))); err != nil || !stored {
 			t.Fatalf("Prefill %s into smaller cache: stored=%t err=%v", key, stored, err)
 		}
 	}
-	if got, want := restored.PrefillKeys(), []string{"b", "c"}; !equalStrings(got, want) {
-		t.Fatalf("restored PrefillKeys = %v, want %v (highest priority survives)", got, want)
+	if got, want := prefilled.EntryListKeys(), []string{"b", "c"}; !equalStrings(got, want) {
+		t.Fatalf("prefilled EntryListKeys = %v, want %v (highest priority survives)", got, want)
 	}
-	if st := restored.Stats(); st.Entries != 2 || st.AccountedBytes != 2*entrySize {
-		t.Errorf("restored entries/accounted = %d/%d, want 2/%d", st.Entries, st.AccountedBytes, 2*entrySize)
+	if st := prefilled.Stats(); st.Entries != 2 || st.AccountedBytes != 2*entrySize {
+		t.Errorf("prefilled entries/accounted = %d/%d, want 2/%d", st.Entries, st.AccountedBytes, 2*entrySize)
 	}
 }
 
@@ -244,5 +245,53 @@ func TestPrefillObservationRecordMethods(t *testing.T) {
 	}
 	if st.SyncFills+st.AsyncFills+st.Hits+st.Misses+st.Bypasses+st.Stales != 0 {
 		t.Errorf("prefill observation moved serving counters: %+v", st)
+	}
+}
+
+type probeErrorFile struct {
+	content []byte
+	read    bool
+}
+
+func (f *probeErrorFile) Stat() (domain.FileStat, error) {
+	return domain.FileStat{Size: int64(len(f.content)), ModTime: modTime}, nil
+}
+
+func (f *probeErrorFile) Read(p []byte) (int, error) {
+	if !f.read {
+		f.read = true
+		return copy(p, f.content), nil
+	}
+	return 0, errors.New("probe read failed")
+}
+
+func (f *probeErrorFile) Seek(int64, int) (int64, error) { return 0, nil }
+func (f *probeErrorFile) Close() error                   { return nil }
+
+func TestProbeReadErrorReleasesReservation(t *testing.T) {
+	// A non-EOF error from the one-byte growth probe (including a
+	// canceled prefill read) fails the fill and releases its reservation
+	// instead of committing bytes after the probe failed.
+	for name, fill := range map[string]func(*memorycache.Cache, domain.File) (*domain.Entry, bool, error){
+		"Fill": func(c *memorycache.Cache, f domain.File) (*domain.Entry, bool, error) { return c.Fill("probe.bin", f) },
+		"Prefill": func(c *memorycache.Cache, f domain.File) (*domain.Entry, bool, error) {
+			return c.Prefill("probe.bin", f)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCache(t, 1<<20, 1)
+			entry, stored, err := fill(c, &probeErrorFile{content: []byte("data")})
+			if err == nil || stored || entry != nil {
+				t.Fatalf("%s: entry=%v stored=%t err=%v, want a probe error and no entry", name, entry, stored, err)
+			}
+			if !strings.Contains(err.Error(), "probe read failed") {
+				t.Errorf("%s error = %v, want the probe error", name, err)
+			}
+			st := c.Stats()
+			if st.Entries != 0 || st.ReservedBytes != 0 || st.AccountedBytes != 0 {
+				t.Errorf("%s after probe error: entries=%d reserved=%d accounted=%d, want all 0",
+					name, st.Entries, st.ReservedBytes, st.AccountedBytes)
+			}
+		})
 	}
 }

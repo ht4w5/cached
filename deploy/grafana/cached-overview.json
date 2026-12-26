@@ -1052,7 +1052,7 @@
       "id": 29,
       "type": "stat",
       "title": "Prefill active",
-      "description": "Restart prefill state: running while the persisted entry list is being warmed from the origin; idle otherwise.",
+      "description": "Restart prefill state: running while the persisted entry list is being prefilled from the origin; idle otherwise.",
       "gridPos": { "x": 0, "y": 61, "w": 6, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
@@ -1123,15 +1123,15 @@
     {
       "id": 31,
       "type": "stat",
-      "title": "Prefill restored bytes (total)",
-      "description": "Body bytes restored into the cache by restart prefill (process lifetime).",
+      "title": "Prefill bytes (total)",
+      "description": "Body bytes loaded into the cache by restart prefill (process lifetime).",
       "gridPos": { "x": 12, "y": 61, "w": 6, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         {
           "refId": "A",
           "expr": "sum(cached_prefill_bytes_total{job=~\"$job\"})",
-          "legendFormat": "Prefill restored bytes (total)"
+          "legendFormat": "Prefill bytes (total)"
         }
       ],
       "fieldConfig": {

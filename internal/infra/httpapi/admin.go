@@ -456,7 +456,7 @@ type statsJSON struct {
 	// binding constraint).
 	ReservationRefused int64 `json:"reservation_refused"`
 
-	// Prefill reports restart warm-up observation: whether the background
+	// Prefill reports restart prefill observation: whether the background
 	// pass is active, its list size/remaining keys, and loaded/skipped/
 	// failed/save-error counters. All zero with active=false when the
 	// entry list is disabled.

@@ -109,7 +109,7 @@ const (
 	// snapshots by default; graceful shutdown still saves the final list.
 	DefaultCacheEntryListInterval time.Duration = 0
 	// DefaultCachePrefillBytesPerSec caps restart prefill origin reads
-	// at 64MiB/s by default so warm-up cannot overwhelm the disk. Zero
+	// at 64MiB/s by default so prefill cannot overwhelm the disk. Zero
 	// disables the rate limit.
 	DefaultCachePrefillBytesPerSec int64 = 64 << 20
 
@@ -308,7 +308,7 @@ type Cache struct {
 
 	// EntryListPath is the file where the ordered list of cached
 	// origin-file keys is saved on graceful shutdown and loaded on
-	// startup to warm the cache. Empty disables the feature (cold
+	// startup to prefill the cache. Empty disables the feature (cold
 	// restart, the default).
 	EntryListPath string
 

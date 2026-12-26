@@ -1,4 +1,4 @@
-// entrylist.go is the restart warm-up runtime: load the persisted
+// entrylist.go is the restart prefill runtime: load the persisted
 // ordered origin-file key list, prefill those entries from the origin
 // in the background (rate-limited, cancellable, respecting current
 // rules and the cache's hard cap), and periodically snapshot the
@@ -12,7 +12,6 @@ package app
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"sync/atomic"
 	"time"
 
@@ -21,18 +20,14 @@ import (
 	"github.com/ht4w5/cached/internal/domain"
 )
 
-// EntryListOptions tunes the restart warm-up runtime.
+// EntryListOptions tunes the restart prefill runtime.
 type EntryListOptions struct {
-	// Path is the persisted list path (for logs/diagnostics only; the
-	// store owns the actual I/O).
-	Path string
-
 	// Interval enables periodic entry-list snapshots; zero disables
 	// them (graceful shutdown still saves the final snapshot).
 	Interval time.Duration
 
 	// PrefillBytesPerSec caps the aggregate origin read rate during
-	// prefill; zero disables pacing.
+	// prefill; zero disables pacing. Negative values normalize to zero.
 	PrefillBytesPerSec int64
 }
 
@@ -42,17 +37,16 @@ type EntryList struct {
 	store       domain.EntryListStore
 	log         zerolog.Logger
 	opts        EntryListOptions
-	rate        int64
 	prefillDone atomic.Bool
+	loadFailed  atomic.Bool
 }
 
 // NewEntryList builds the runtime over one serving stack and store.
 func NewEntryList(files *FileServer, store domain.EntryListStore, opts EntryListOptions, log zerolog.Logger) *EntryList {
-	rate := opts.PrefillBytesPerSec
-	if rate < 0 {
-		rate = 0
+	if opts.PrefillBytesPerSec < 0 {
+		opts.PrefillBytesPerSec = 0
 	}
-	return &EntryList{files: files, store: store, log: log, opts: opts, rate: rate}
+	return &EntryList{files: files, store: store, log: log, opts: opts}
 }
 
 // Start launches the prefill/snapshot goroutine until the returned stop
@@ -73,21 +67,25 @@ func (e *EntryList) Start(ctx context.Context) (stop func()) {
 
 // run loads the list, prefills keys in persisted order, then ticks
 // periodic snapshots until canceled. An interrupted prefill leaves
-// prefillDone false so SaveFinal skips overwriting the old list.
+// prefillDone false so SaveFinal skips overwriting the old list; an
+// unreadable list sets loadFailed and disables every save instead.
 func (e *EntryList) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	path := e.store.Path()
 	keys, err := e.store.Load()
 	switch {
 	case err == nil:
-		e.log.Info().Str("path", e.opts.Path).Int("entries", len(keys)).Msg("entry list loaded")
+		e.log.Info().Str("path", path).Int("entries", len(keys)).Msg("entry list loaded")
 	case errors.Is(err, domain.ErrEntryListNotFound):
-		e.log.Info().Str("path", e.opts.Path).Msg("entry list not found; starting cold")
+		e.log.Info().Str("path", path).Msg("entry list not found; starting cold")
 		keys = nil
 	default:
-		e.log.Warn().Err(err).Str("path", e.opts.Path).Msg("entry list unreadable; starting cold")
-		keys = nil
+		e.loadFailed.Store(true)
+		e.log.Warn().Err(err).Str("path", path).
+			Msg("entry list unreadable; starting cold (entry-list saves disabled until the file is fixed or removed)")
+		return
 	}
 
 	total := len(keys)
@@ -95,42 +93,34 @@ func (e *EntryList) run(ctx context.Context) {
 		e.files.cache.RecordPrefillStart(total)
 		e.log.Info().
 			Int("total_entries", total).
-			Int64("rate_bytes_per_sec", e.rate).
+			Int64("rate_bytes_per_sec", e.opts.PrefillBytesPerSec).
 			Msg("prefill started")
 	}
 
 	start := time.Now()
-	var loaded, skipped, failed int
-	var restoredBytes int64
+	var totals prefillTotals
 	processed := 0
+	interrupted := false
 	for _, key := range keys {
 		if ctx.Err() != nil {
+			interrupted = true
 			break
 		}
-		outcome, nbytes := e.prefillKey(ctx, key)
-		if outcome == prefillAborted {
+		attempt := e.prefillAttempt(ctx, key)
+		if attempt.aborted {
+			interrupted = true
 			break
 		}
 		processed++
-		switch outcome {
-		case prefillLoaded:
-			loaded++
-			restoredBytes += nbytes
-			e.files.cache.RecordPrefillResult(domain.PrefillLoadedResult, nbytes)
-		case prefillSkipped:
-			skipped++
-			e.files.cache.RecordPrefillResult(domain.PrefillSkippedResult, 0)
-		case prefillFailed:
-			failed++
-			e.files.cache.RecordPrefillResult(domain.PrefillFailedResult, 0)
-		}
+		totals.add(attempt.result, attempt.bytes)
+		e.files.cache.RecordPrefillResult(attempt.result, attempt.bytes)
 	}
 
 	remaining := total - processed
 	if total > 0 {
 		e.files.cache.RecordPrefillStop()
 	}
-	complete := ctx.Err() == nil && remaining == 0
+	complete := !interrupted && processed == total
 	e.prefillDone.Store(complete)
 	dur := time.Since(start)
 	if total > 0 {
@@ -143,10 +133,10 @@ func (e *EntryList) run(ctx context.Context) {
 			msg = "prefill interrupted"
 		}
 		ev.
-			Int("loaded", loaded).
-			Int64("bytes", restoredBytes).
-			Int("skipped", skipped).
-			Int("failed", failed).
+			Int("loaded", totals.loaded).
+			Int64("bytes", totals.bytes).
+			Int("skipped", totals.skipped).
+			Int("failed", totals.failed).
 			Int("remaining", remaining).
 			Dur("duration", dur).
 			Msg(msg)
@@ -171,81 +161,69 @@ func (e *EntryList) run(ctx context.Context) {
 	}
 }
 
-// prefillOutcome is one key's prefill result (or aborted mid-key).
-type prefillOutcome uint8
+// prefillTotals accumulates one pass's counts for the completion log.
+type prefillTotals struct {
+	loaded  int
+	skipped int
+	failed  int
+	bytes   int64
+}
 
-const (
-	prefillLoaded prefillOutcome = iota
-	prefillSkipped
-	prefillFailed
-	prefillAborted
-)
+func (t *prefillTotals) add(kind domain.PrefillResult, bytes int64) {
+	switch kind {
+	case domain.PrefillLoadedResult:
+		t.loaded++
+		t.bytes += bytes
+	case domain.PrefillSkippedResult:
+		t.skipped++
+	case domain.PrefillFailedResult:
+		t.failed++
+	}
+}
 
-// prefillKey reproduces the serving path's rule/size decisions for one
-// key and, when allowed, prefills it from the confined origin. Causes
-// are logged at debug only; the per-pass summary carries the counts.
-func (e *EntryList) prefillKey(ctx context.Context, key string) (prefillOutcome, int64) {
-	if domain.IsListingKey(key) {
-		e.log.Debug().Str("key", key).Str("reason", "synthetic_listing_key").Msg("prefill skipped")
-		return prefillSkipped, 0
+// prefillAttempt is one key's prefill result, or aborted when context
+// cancellation interrupted the fill mid-key.
+type prefillAttempt struct {
+	result  domain.PrefillResult
+	bytes   int64
+	aborted bool
+}
+
+// prefillAttempt resolves one key under the current policy (via the
+// FileServer's own decision path), then prefills it under the rate
+// limit and cancellation. Per-key causes are debug logs; the pass
+// summary carries the counts.
+func (e *EntryList) prefillAttempt(ctx context.Context, key string) prefillAttempt {
+	cand := e.files.openPrefillCandidate(key)
+	if cand.err != nil {
+		e.log.Debug().Err(cand.err).Str("key", key).Str("reason", cand.reason).Msg("prefill failed")
+		return prefillAttempt{result: domain.PrefillFailedResult}
 	}
-	s := e.files
-	urlPath := "/" + key
-	if s.rules.Never(urlPath, domain.PathTypeFile) {
-		e.log.Debug().Str("key", key).Str("reason", "cache_never_rule").Msg("prefill skipped")
-		return prefillSkipped, 0
-	}
-	st, err := s.src.Stat(key)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			e.log.Debug().Str("key", key).Str("reason", "origin_missing").Msg("prefill skipped")
-			return prefillSkipped, 0
-		}
-		e.log.Debug().Err(err).Str("key", key).Str("reason", "origin_stat_failed").Msg("prefill failed")
-		return prefillFailed, 0
-	}
-	if st.IsDir {
-		e.log.Debug().Str("key", key).Str("reason", "origin_not_a_file").Msg("prefill skipped")
-		return prefillSkipped, 0
-	}
-	aspects := s.rules.Match(urlPath, st.Size, domain.PathTypeFile)
-	if aspects.Cache == domain.CacheNever {
-		e.log.Debug().Str("key", key).Str("reason", "cache_never_rule").Msg("prefill skipped")
-		return prefillSkipped, 0
-	}
-	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
-		e.log.Debug().Str("key", key).Str("reason", "over_max_entry_size").Msg("prefill skipped")
-		return prefillSkipped, 0
+	if cand.reason != "" {
+		e.log.Debug().Str("key", key).Str("reason", cand.reason).Msg("prefill skipped")
+		return prefillAttempt{result: domain.PrefillSkippedResult}
 	}
 
-	f, err := s.src.Open(key)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			e.log.Debug().Str("key", key).Str("reason", "origin_missing").Msg("prefill skipped")
-			return prefillSkipped, 0
-		}
-		e.log.Debug().Err(err).Str("key", key).Str("reason", "origin_open_failed").Msg("prefill failed")
-		return prefillFailed, 0
-	}
+	f := cand.file
 	pf := &pacedPrefillFile{
 		File:        &cancelableFile{File: f, ctx: ctx},
 		ctx:         ctx,
-		bytesPerSec: e.rate,
+		bytesPerSec: e.opts.PrefillBytesPerSec,
 	}
-	entry, stored, err := s.cache.Prefill(key, pf)
+	entry, stored, err := e.files.cache.Prefill(key, pf)
 	_ = f.Close()
 	if err != nil {
 		if ctx.Err() != nil {
-			return prefillAborted, 0
+			return prefillAttempt{aborted: true}
 		}
 		e.log.Debug().Err(err).Str("key", key).Str("reason", "prefill_failed").Msg("prefill failed")
-		return prefillFailed, 0
+		return prefillAttempt{result: domain.PrefillFailedResult}
 	}
 	if !stored {
 		e.log.Debug().Str("key", key).Str("reason", "not_stored").Msg("prefill skipped")
-		return prefillSkipped, 0
+		return prefillAttempt{result: domain.PrefillSkippedResult}
 	}
-	return prefillLoaded, entry.Size
+	return prefillAttempt{result: domain.PrefillLoadedResult, bytes: entry.Size}
 }
 
 // prefillReadChunk bounds one paced prefill read so the limiter paces
@@ -298,10 +276,16 @@ func (e *EntryList) PrefillDone() bool { return e.prefillDone.Load() }
 
 // SaveFinal snapshots the current entry list after a normal shutdown.
 // It refuses to overwrite the persisted list when prefill did not finish
-// (a fast restart mid-prefill would otherwise truncate the old list).
+// (a fast restart mid-prefill would otherwise truncate the old list) or
+// when the existing list was unreadable at startup.
 func (e *EntryList) SaveFinal() error {
+	path := e.store.Path()
+	if e.loadFailed.Load() {
+		e.log.Info().Str("path", path).Msg("entry list save skipped: entry list unreadable")
+		return nil
+	}
 	if !e.prefillDone.Load() {
-		e.log.Info().Str("path", e.opts.Path).Msg("entry list save skipped: prefill incomplete")
+		e.log.Info().Str("path", path).Msg("entry list save skipped: prefill incomplete")
 		return nil
 	}
 	return e.saveSnapshot("final", true)
@@ -311,17 +295,18 @@ func (e *EntryList) SaveFinal() error {
 // origin-file key list, recording save failures for observation and
 // logging them without crashing the process.
 func (e *EntryList) saveSnapshot(reason string, successAtInfo bool) error {
-	keys := e.files.cache.PrefillKeys()
+	path := e.store.Path()
+	keys := e.files.cache.EntryListKeys()
 	if err := e.store.Save(keys); err != nil {
 		e.files.cache.RecordEntryListSaveError()
-		e.log.Error().Err(err).Str("path", e.opts.Path).Str("save", reason).Msg("entry list save failed")
+		e.log.Error().Err(err).Str("path", path).Str("save", reason).Msg("entry list save failed")
 		return err
 	}
 	ev := e.log.Debug()
 	if successAtInfo {
 		ev = e.log.Info()
 	}
-	ev.Str("path", e.opts.Path).Int("entries", len(keys)).Str("save", reason).Msg("entry list saved")
+	ev.Str("path", path).Int("entries", len(keys)).Str("save", reason).Msg("entry list saved")
 	return nil
 }
 

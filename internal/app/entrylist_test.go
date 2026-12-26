@@ -92,7 +92,7 @@ func TestEntryListPrefillsPersistedOrderAndSavesFinal(t *testing.T) {
 	if err := f.store.Save([]string{"b.txt", "a.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: f.path}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()
@@ -161,7 +161,7 @@ func TestEntryListPrefillRespectsRulesCutoffAndOriginChecks(t *testing.T) {
 	if err := f.store.Save(keys); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: f.path}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()
@@ -206,7 +206,7 @@ func TestEntryListCountsOriginOpenFailure(t *testing.T) {
 	if err := f.store.Save([]string{"a.txt", "b.txt"}); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: f.path}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()
@@ -231,13 +231,13 @@ func TestEntryListRateLimitPacesPrefillReads(t *testing.T) {
 	if err := f.store.Save([]string{"slow.bin"}); err != nil {
 		t.Fatal(err)
 	}
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: f.path, PrefillBytesPerSec: 4000}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{PrefillBytesPerSec: 4000}, f.logger())
 	start := time.Now()
 	stop := el.Start(context.Background())
 	waitFor(t, "paced prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()
 	elapsed := time.Since(start)
-	if elapsed < 70*time.Millisecond {
+	if !raceEnabled && elapsed < 70*time.Millisecond {
 		t.Errorf("paced prefill took %v, want >= 70ms for 400 bytes at 4000 B/s", elapsed)
 	}
 	if st := f.cache.Stats(); st.PrefillLoaded != 1 || st.PrefillFailed != 0 {
@@ -251,7 +251,7 @@ func TestEntryListRateLimitPacesPrefillReads(t *testing.T) {
 	if _, err := pf.Read(buf); err != nil {
 		t.Fatalf("unpaced Read: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+	if elapsed := time.Since(start); !raceEnabled && elapsed > 50*time.Millisecond {
 		t.Errorf("unpaced Read took %v, want immediate", elapsed)
 	}
 }
@@ -285,7 +285,6 @@ func TestEntryListCancellationStopsPacedPrefillAndPreservesList(t *testing.T) {
 		t.Fatal(err)
 	}
 	el := NewEntryList(f.files, f.store, EntryListOptions{
-		Path:               f.path,
 		PrefillBytesPerSec: 1000, // 10s for this file
 	}, f.logger())
 	stop := el.Start(context.Background())
@@ -293,7 +292,7 @@ func TestEntryListCancellationStopsPacedPrefillAndPreservesList(t *testing.T) {
 
 	start := time.Now()
 	stop()
-	if elapsed := time.Since(start); elapsed > 1*time.Second {
+	if elapsed := time.Since(start); !raceEnabled && elapsed > 1*time.Second {
 		t.Errorf("stop took %v, want cancellation of the in-flight read quickly", elapsed)
 	}
 	st := f.cache.Stats()
@@ -322,7 +321,7 @@ func TestEntryListCancellationStopsPacedPrefillAndPreservesList(t *testing.T) {
 
 func TestEntryListPeriodicSnapshotSavesCompletedPrefill(t *testing.T) {
 	f := newEntryListFixture(t, map[string]string{"late.txt": "late bytes"}, nil, nil, 1<<20)
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: f.path, Interval: 20 * time.Millisecond}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{Interval: 20 * time.Millisecond}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "empty prefill completion", func() bool { return el.prefillDone.Load() })
 
@@ -347,17 +346,57 @@ func TestEntryListPeriodicSnapshotSavesCompletedPrefill(t *testing.T) {
 	}
 }
 
-func TestEntryListSaveFailureCountsAndLogs(t *testing.T) {
+func TestEntryListUnreadableListPreservesFileAndDisablesSaves(t *testing.T) {
 	f := newEntryListFixture(t, map[string]string{"a.txt": "alpha"}, nil, nil, 1<<20)
-	// Point the store at a path whose parent is a regular file, so Save
-	// fails deterministically even as root.
-	badParent := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(badParent, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(f.path, []byte("not-json\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	badPath := filepath.Join(badParent, "entries.jsonl")
-	f.store = entrylist.New(badPath)
-	el := NewEntryList(f.files, f.store, EntryListOptions{Path: badPath}, f.logger())
+	el := NewEntryList(f.files, f.store, EntryListOptions{Interval: time.Millisecond}, f.logger())
+	// A load failure returns immediately (no prefill/ticker runs), so
+	// drive the pass directly and then verify the final save is skipped.
+	el.run(context.Background())
+	if !el.loadFailed.Load() || el.PrefillDone() {
+		t.Errorf("unreadable load state = loadFailed %t prefillDone %t, want true/false",
+			el.loadFailed.Load(), el.PrefillDone())
+	}
+	if err := el.SaveFinal(); err != nil {
+		t.Fatalf("SaveFinal on unreadable list: %v", err)
+	}
+	got, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "not-json\n" {
+		t.Errorf("unreadable list file = %q, want original bytes preserved (no save)", got)
+	}
+	if st := f.cache.Stats(); st.PrefillTotal != 0 || st.EntryListSaveErrors != 0 {
+		t.Errorf("unreadable pass stats = %+v, want no prefill or save-error counters", st)
+	}
+	out := f.log.String()
+	for _, want := range []string{
+		"entry list unreadable; starting cold (entry-list saves disabled until the file is fixed or removed)",
+		"entry list save skipped: entry list unreadable",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log missing %q: %s", want, out)
+		}
+	}
+}
+
+// saveFailStore loads as a clean cold start but every snapshot save
+// fails, so the final-save error path is deterministic even as root.
+type saveFailStore struct {
+	path string
+}
+
+func (s *saveFailStore) Path() string            { return s.path }
+func (s *saveFailStore) Load() ([]string, error) { return nil, domain.ErrEntryListNotFound }
+func (s *saveFailStore) Save([]string) error     { return errors.New("synthetic disk full") }
+
+func TestEntryListSaveFailureCountsAndLogs(t *testing.T) {
+	f := newEntryListFixture(t, map[string]string{"a.txt": "alpha"}, nil, nil, 1<<20)
+	badPath := filepath.Join(t.TempDir(), "entries.jsonl")
+	el := NewEntryList(f.files, &saveFailStore{path: badPath}, EntryListOptions{}, f.logger())
 	stop := el.Start(context.Background())
 	waitFor(t, "empty prefill completion", func() bool { return el.prefillDone.Load() })
 	stop()

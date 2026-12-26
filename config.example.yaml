@@ -149,7 +149,7 @@ cache:
                                 # hashing the whole cache every minute would burn CPU.
                                 # 0s disables the verification sweep (checksums are still
                                 # computed when integrity_check is on)
-  entry_list_path: ""           # opt-in restart warm-up: file storing the ordered list of
+  entry_list_path: ""           # opt-in restart prefill: file storing the ordered list of
                                 # cached origin-file keys (no bytes or stats). Saved
                                 # atomically on graceful shutdown, loaded on startup and
                                 # prefilled from the origin in the background. Empty
@@ -159,7 +159,7 @@ cache:
                                 # resilience (0s = shutdown-only); ignored when
                                 # entry_list_path is empty (startup warns)
   prefill_bytes_per_sec: 64MiB  # restart prefill read-rate cap (bytes per second); 64MiB
-                                # by default so warm-up cannot overwhelm the origin disk.
+                                # by default so prefill cannot overwhelm the origin disk.
                                 # 0 disables pacing. Normal request fills/loaders are never
                                 # rate-limited.
 

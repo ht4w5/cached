@@ -9,10 +9,10 @@ files were cached, in retention-priority order**, and re-reading them.
 
 ## Decision
 
-Add an opt-in restart warm-up path, disabled by default
+Add an opt-in restart prefill path, disabled by default
 (`cache.entry_list_path: ""`):
 
-- **Keys only, priority ordered.** `Cache.PrefillKeys()` snapshots stored
+- **Keys only, priority ordered.** `Cache.EntryListKeys()` snapshots stored
   origin-file keys in W-TinyLFU eviction order (window tail→front, then probation,
   then protected), least valuable first. Synthetic listing keys (`\x00index:`) are
   excluded — listings are generated content and regenerate lazily from their
@@ -38,7 +38,7 @@ Add an opt-in restart warm-up path, disabled by default
 - **Current policy applies.** Prefill re-checks `cache: never` rules,
   `cache.max_entry_size` (overridable by `cache: always`), origin existence/type,
   and origin confinement via the normal source. Changed origins yield current
-  bytes; missing/non-file/skipped keys are skipped and counted. Restored entries
+  bytes; missing/non-file/skipped keys are skipped and counted. Prefilled entries
   start with fresh stats (hits/bytes/timestamps reset); the persisted order is what
   preserves relative retention priority if the cap shrinks.
 - **Snapshots and interruption safety.** Graceful shutdown saves the final list

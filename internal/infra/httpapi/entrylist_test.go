@@ -59,7 +59,7 @@ func TestRestartPrefillMakesCachedEntriesHITWithoutOriginRead(t *testing.T) {
 	// First lifetime: cold start, fill two files through the HTTP handler,
 	// then graceful shutdown persists the ordered key list.
 	first := newPrefillHTTPStack(t, root, nil, 1<<30)
-	el1 := app.NewEntryList(first.files, entrylist.New(storePath), app.EntryListOptions{Path: storePath}, log)
+	el1 := app.NewEntryList(first.files, entrylist.New(storePath), app.EntryListOptions{}, log)
 	stop1 := el1.Start(context.Background())
 	t.Cleanup(stop1)
 	pollUntil(t, 5*time.Second, "first entry list load", el1.PrefillDone)
@@ -94,7 +94,7 @@ func TestRestartPrefillMakesCachedEntriesHITWithoutOriginRead(t *testing.T) {
 	// persisted list in the background, and an HTTP hit serves from RAM
 	// without opening the origin file.
 	second := newPrefillHTTPStack(t, root, nil, 1<<30)
-	el2 := app.NewEntryList(second.files, entrylist.New(storePath), app.EntryListOptions{Path: storePath}, log)
+	el2 := app.NewEntryList(second.files, entrylist.New(storePath), app.EntryListOptions{}, log)
 	stop2 := el2.Start(context.Background())
 	t.Cleanup(stop2)
 	pollUntil(t, 5*time.Second, "restart prefill completion", func() bool {
@@ -145,7 +145,7 @@ func TestRestartPrefillRespectsCurrentRulesAndCap(t *testing.T) {
 	// big.bin is 256KiB (over the cutoff, no cache: always override);
 	// sub/nested.txt is cache: never.
 	stack := newPrefillHTTPStack(t, root, ruleSet, 1000)
-	el := app.NewEntryList(stack.files, entrylist.New(storePath), app.EntryListOptions{Path: storePath}, zerolog.New(io.Discard))
+	el := app.NewEntryList(stack.files, entrylist.New(storePath), app.EntryListOptions{}, zerolog.New(io.Discard))
 	stop := el.Start(context.Background())
 	t.Cleanup(stop)
 	pollUntil(t, 5*time.Second, "rule-filtered prefill completion", func() bool {

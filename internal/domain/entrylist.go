@@ -1,6 +1,6 @@
 // entrylist.go holds the persistence seam for the cache entry list:
 // the ordered origin-file keys saved on graceful shutdown and loaded on
-// restart to warm the cache. The file format and atomic replacement
+// restart to prefill the cache. The file format and atomic replacement
 // belong to the infra implementation; the app depends only on this
 // narrow interface.
 
@@ -15,6 +15,10 @@ var ErrEntryListNotFound = errors.New("entry list not found")
 
 // EntryListStore persists the ordered cache entry keys.
 type EntryListStore interface {
+	// Path reports the store's configured file path (used for logs and
+	// diagnostics).
+	Path() string
+
 	// Load returns the persisted keys in their saved priority order
 	// (least valuable first), or an error wrapping ErrEntryListNotFound
 	// when no list exists yet.

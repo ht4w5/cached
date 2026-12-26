@@ -362,6 +362,64 @@ func (s *FileServer) fill(name, urlPath string, decision domain.Decision, gateAl
 	}
 }
 
+// prefillCandidate is FileServer's current-policy decision for one
+// entry-list key. Exactly one outcome is set: file when prefill may
+// read it, reason when skipped, or err when the origin stat/open
+// failed (reason then labels the failure for debug logging).
+type prefillCandidate struct {
+	file   domain.File
+	reason string
+	err    error
+}
+
+// openPrefillCandidate resolves one entry-list key under the current
+// rules and entry-size cutoff, opening the origin file when allowed.
+// The rule/size decision mirrors the serving path (size-free
+// `cache: never` skips before any stat; size-bound `cache: never` and
+// the admission cutoff bind once the stat size is known; `cache: always`
+// still overrides the cutoff but never the hard cap inside the cache).
+// Synthetic listing keys are skipped: listings regenerate lazily.
+func (s *FileServer) openPrefillCandidate(key string) prefillCandidate {
+	if domain.IsListingKey(key) {
+		return prefillCandidate{reason: "synthetic_listing_key"}
+	}
+	urlPath := "/" + key
+	if s.rules.Never(urlPath, domain.PathTypeFile) {
+		return prefillCandidate{reason: "cache_never_rule"}
+	}
+	st, err := s.src.Stat(key)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return prefillCandidate{reason: "origin_missing"}
+		}
+		return prefillCandidate{
+			reason: "origin_stat_failed",
+			err:    fmt.Errorf("stat origin for prefill %s: %w", key, err),
+		}
+	}
+	if st.IsDir {
+		return prefillCandidate{reason: "origin_not_a_file"}
+	}
+	aspects := s.rules.Match(urlPath, st.Size, domain.PathTypeFile)
+	if aspects.Cache == domain.CacheNever {
+		return prefillCandidate{reason: "cache_never_rule"}
+	}
+	if aspects.Cache != domain.CacheAlways && st.Size > s.maxEntrySize {
+		return prefillCandidate{reason: "over_max_entry_size"}
+	}
+	f, err := s.src.Open(key)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return prefillCandidate{reason: "origin_missing"}
+		}
+		return prefillCandidate{
+			reason: "origin_open_failed",
+			err:    fmt.Errorf("open origin for prefill %s: %w", key, err),
+		}
+	}
+	return prefillCandidate{file: f}
+}
+
 // streamOrigin streams the origin file (BYPASS, the ticket-01 origin
 // path): one fresh handle, stat'd from the handle itself so the served
 // metadata always describes the streamed bytes, and closed when the

@@ -170,13 +170,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// files, with their rules matched as path_type: dir.
 	files := app.NewFileServerWithAutoIndex(origin, cache, cfg.Cache.MaxEntrySize, cfg.Cache.SyncFillMax, cfg.Cache.RevalidateTTL, ruleSet, cfg.Autoindex.Mode)
 
-	// Optional restart warm-up (entry list): enabled only when a path is
+	// Optional restart prefill (entry list): enabled only when a path is
 	// configured. The store persists only origin-file keys; the runtime
 	// loads and prefills them in the background while serving normally.
 	var entryList *app.EntryList
 	if cfg.Cache.EntryListPath != "" {
 		entryList = app.NewEntryList(files, entrylist.New(cfg.Cache.EntryListPath), app.EntryListOptions{
-			Path:               cfg.Cache.EntryListPath,
 			Interval:           cfg.Cache.EntryListInterval,
 			PrefillBytesPerSec: cfg.Cache.PrefillBytesPerSec,
 		}, log)

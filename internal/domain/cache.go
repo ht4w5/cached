@@ -217,13 +217,13 @@ type Cache interface {
 	// not count as one.
 	Evict(key string) bool
 
-	// PrefillKeys snapshots the stored origin-file keys in retention
+	// EntryListKeys snapshots the stored origin-file keys in retention
 	// eviction order (least valuable first), omitting synthetic listing
-	// keys. The entry list persists this order so a restart restores
-	// the most valuable entries when the cap is smaller.
-	PrefillKeys() []string
+	// keys. The entry list persists this order so a restart prefills
+	// the most valuable entries first when the cap is smaller.
+	EntryListKeys() []string
 
-	// Prefill restores one origin file into the cache without counting
+	// Prefill loads one origin file into the cache without counting
 	// as user traffic: it bypasses admission (no sketch access) and the
 	// min-access gate, skips a key that is already stored, and otherwise
 	// uses the same reserve-before-read pipeline as Fill — the hard cap
@@ -239,7 +239,7 @@ type Cache interface {
 
 	// RecordPrefillResult records one processed key's outcome and
 	// decrements remaining (floored at zero); kind loaded adds bytes to
-	// the restored-bytes counter.
+	// the prefill-bytes counter.
 	RecordPrefillResult(kind PrefillResult, bytes int64)
 
 	// RecordPrefillStop ends the active pass (active=false); an

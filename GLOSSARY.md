@@ -77,7 +77,7 @@ A generated directory index (autoindex, html or json) stored as an entry and rev
 _Avoid_: "autoindex entry", "index page" as if separate concepts — there is one concept.
 
 **Entry list**:
-The persisted, ordered list of cached origin-file keys (no bytes, metadata, or stats): least valuable first from retention eviction order, saved atomically on graceful shutdown (and optionally periodically), loaded on startup to warm the cache. Synthetic listing keys are excluded.
+The persisted, ordered list of cached origin-file keys (no bytes, metadata, or stats): least valuable first from retention eviction order, saved atomically on graceful shutdown (and optionally periodically), loaded on startup to prefill the cache. Synthetic listing keys are excluded.
 _Avoid_: "manifest", "hint file", "cache dump"
 
 ### Filling
@@ -92,7 +92,7 @@ _Avoid_: "worker", "job"
 
 **Prefill**:
 The background, byte-rate-limited startup load of Entry list paths from the origin back into the cache. Not user traffic: it bypasses admission/gate/sketch bookkeeping, respects current rules and the hard cap, and reports dedicated observation counters.
-_Avoid_: "preload", "restore" (bytes are re-read from the origin, not loaded from disk)
+_Avoid_: "preload", "restore", "warm-up", "warm" (bytes are re-read from the origin, not loaded from disk)
 
 ### Origin
 

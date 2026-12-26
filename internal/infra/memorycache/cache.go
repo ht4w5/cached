@@ -9,6 +9,7 @@
 package memorycache
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -249,7 +250,7 @@ func (c *Cache) FillAlways(key string, f domain.File) (*domain.Entry, bool, erro
 	return c.fill(key, f, fillForced)
 }
 
-// Prefill restores one origin file without counting as user traffic:
+// Prefill loads one origin file without counting as user traffic:
 // admission/sketch and the min-access gate are bypassed, an existing
 // key is left untouched without reading f, and a refused reservation
 // reports not stored without incrementing serving refusal counters.
@@ -320,7 +321,12 @@ func (c *Cache) fill(key string, f domain.File, mode fillAdmission) (*domain.Ent
 		s.release(need)
 		return nil, false, fmt.Errorf("read origin for fill %s: %w", key, err)
 	}
-	if grew(f) { // one probe byte beyond the reserved size
+	grewMore, err := grew(f) // one probe byte beyond the reserved size
+	if err != nil {
+		s.release(need)
+		return nil, false, fmt.Errorf("probe origin for fill %s: %w", key, err)
+	}
+	if grewMore {
 		s.release(need)
 		return nil, false, nil // grew mid-read: drop, do not cache wrong bytes
 	}
@@ -329,11 +335,19 @@ func (c *Cache) fill(key string, f domain.File, mode fillAdmission) (*domain.Ent
 
 // grew reports whether f holds more bytes than were reserved — the file
 // grew between stat and read, so an entry would describe bytes that are
-// no longer the file's.
-func grew(f domain.File) bool {
+// no longer the file's. A non-EOF probe error (for example a canceled
+// prefill read) is reported to the caller so the reservation is released
+// instead of committing after the failed probe.
+func grew(f domain.File) (bool, error) {
 	var probe [1]byte
-	n, _ := f.Read(probe[:])
-	return n > 0
+	n, err := f.Read(probe[:])
+	if n > 0 {
+		return true, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return false, nil
 }
 
 // RecordHit counts one completed HIT response served from e.
@@ -538,12 +552,12 @@ func (c *Cache) Usage() []domain.ShardUsage {
 	return usage
 }
 
-// PrefillKeys snapshots stored origin-file keys in retention eviction
+// EntryListKeys snapshots stored origin-file keys in retention eviction
 // order, least valuable first. Synthetic listing keys are omitted —
 // listings regenerate from their directory's mtime. Shard groups appear
 // in shard order; shards evict independently, so relative priority across
 // shards is irrelevant.
-func (c *Cache) PrefillKeys() []string {
+func (c *Cache) EntryListKeys() []string {
 	var keys []string
 	for _, s := range c.shards {
 		s.mu.Lock()

@@ -115,7 +115,7 @@ Every shipped knob is documented with its default in
 [config.example.yaml](config.example.yaml) — server (TCP or `unix:` listen), http
 (timeouts, h2c), admin, autoindex mode, the cache (hard cap, admission cutoffs,
 W-TinyLFU ratios, freshness window, the reconcile and integrity sweeps, and the
-optional entry-list/prefill warm-up), the ordered `rules[]` list, and logging.
+optional entry-list prefill), the ordered `rules[]` list, and logging.
 Start a deployment file from it. Values parse the human forms: sizes `40GiB`,
 durations `30s`, socket modes `0660`. Invalid values and invalid rules abort
 startup naming the offending key — `--check-config` exercises that whole path
@@ -137,7 +137,7 @@ semantics live in `docs/adr/0003`.
 Config and rule changes are restart-only in v1 — restart the process (or
 `docker compose restart cached`) to pick them up. The cache is memory-only by
 default: every restart starts cold and re-fills from origin. An operator can opt
-into restart warm-up with `cache.entry_list_path`: the service persists only the
+into restart prefill with `cache.entry_list_path`: the service persists only the
 ordered list of cached **origin-file keys** (no bytes or entry stats), atomically
 on graceful shutdown (plus optional periodic snapshots via
 `cache.entry_list_interval`, default `0s`), and on startup prefills those paths

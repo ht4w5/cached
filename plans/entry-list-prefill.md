@@ -8,7 +8,7 @@ The cache is memory-only today: every restart starts cold, so the first traffic
 replays the origin read storm the cache exists to absorb. `.scratch/cached/spec.md`
 lists warm-up persistence as out of scope and `README.md` documents cold restarts.
 
-This change adds a narrow, opt-in warm-up path:
+This change adds a narrow, opt-in prefill path:
 
 - persist only the **list of cached origin-file keys** (no file bytes, no persisted
   stats or metadata) in eviction-priority order;
@@ -18,7 +18,7 @@ This change adds a narrow, opt-in warm-up path:
 
 Confirmed decisions:
 
-1. Keys only, ordered least-valuable first (eviction order); restored entries start
+1. Keys only, ordered least-valuable first (eviction order); prefilled entries start
    with fresh stats.
 2. Atomic save on graceful shutdown; optional periodic snapshot via
    `cache.entry_list_interval` (0 disables periodic saves).
@@ -43,12 +43,12 @@ Confirmed decisions:
 Add two cache operations to `domain.Cache` (or a small `domain.PrefillCache`
 interface embedded by `Cache`; no other `domain.Cache` implementations exist):
 
-- `PrefillKeys() []string` — snapshot stored **origin-file** keys in retention
+- `EntryListKeys() []string` — snapshot stored **origin-file** keys in retention
   eviction order, least valuable first. Each shard's keys are emitted in victim
   order (`window` tail→front, `probation` tail→front, `protected` tail→front),
   skipping synthetic listing keys (`domain.IsListingKey`). Concatenating per-shard
   groups is fine: shards evict independently.
-- `Prefill(key string, f File) (*Entry, bool, error)` — restore one entry using the
+- `Prefill(key string, f File) (*Entry, bool, error)` — prefill one entry using the
   existing reserve-before-read pipeline, with these differences from `Fill`:
   - no `Policy.Admit` / sketch access and no admission-gate bookkeeping (prefill is
     not user traffic);
@@ -58,7 +58,7 @@ interface embedded by `Cache`; no other `domain.Cache` implementations exist):
   - still commits through the normal shard commit path, so integrity checksums,
     accounting, timestamps, and last-committer-wins behavior are unchanged;
   - does not increment fill, rule-decision, gate, or reservation-refusal serving
-    counters. Pressure evictions caused by restoring into a smaller cap still count
+    counters. Pressure evictions caused by prefilling into a smaller cap still count
     normally.
 
 Add a small `KeysInEvictionOrder()`-style method to `domain.Policy`/`wtinylfu`
@@ -94,7 +94,8 @@ store, logger, and interval:
   preserves persisted priority order exactly and avoids a restart read storm) until
   the returned stop function cancels and waits — mirroring `Sweeper.Start`.
   1. `Load()` the key list. Missing → log info/debug and continue with no keys.
-     Corrupt/unreadable → warn and continue cold (never fail startup).
+     Corrupt/unreadable → warn, continue cold, and disable saves for that lifetime
+     so the unreadable file is preserved (never fail startup).
   2. For each key in order, while `ctx` is active:
      - map key to URL path (`"/" + key`); check `rules.Never(urlPath,
        PathTypeFile)` — skip `cache: never` paths;
@@ -114,7 +115,7 @@ store, logger, and interval:
   until the byte budget catches up; honor `ctx` while sleeping/reading so shutdown
   stays immediate. Implement with stdlib timing (no new dependency); `0` bypasses
   the pacing reader. Normal request fills and loaders are not rate-limited.
-- **Save policy**: `SaveSnapshot()` snapshots `cache.PrefillKeys()` and calls
+- **Save policy**: `SaveSnapshot()` snapshots `cache.EntryListKeys()` and calls
   `store.Save`. Skip saving whenever prefill is incomplete — a fast restart during
   prefill must not overwrite the persisted list with a partial subset. Log save
   failures at error level without crashing. Periodic saves and final save use the
@@ -129,7 +130,7 @@ Prefill is background work that can run for minutes under the rate limit, so it
 needs the same observation discipline as serving without per-key cardinality:
 
 - **Structured logs (zerolog)**:
-  - list load: info/debug when missing (cold start), `entry_list_loaded` with path
+  - list load: info/debug when missing (cold start), an `"entry list loaded"` log with path
     and key count when present; warn with path/error on corrupt/unreadable list;
   - prefill start: one info line with `total_entries`, `rate_bytes_per_sec`;
   - completion/cancellation: one info/warn summary with `loaded`, `bytes`,
@@ -141,7 +142,7 @@ needs the same observation discipline as serving without per-key cardinality:
 - **Cache counters (`domain.Stats`)**: add dedicated prefill fields so they never
   mix with serving counters:
   - `PrefillActive bool`, `PrefillTotal int64`, `PrefillRemaining int64`;
-  - `PrefillLoaded int64` (entries stored), `PrefillBytes int64` (bytes restored),
+  - `PrefillLoaded int64` (entries stored), `PrefillBytes int64` (bytes prefetched),
     `PrefillSkipped int64` (policy/missing/non-file/already-stored/not-stored),
     `PrefillFailed int64` (open/read/unexpected errors);
   - `EntryListSaveErrors int64` (failed snapshot saves).
@@ -217,7 +218,7 @@ verification when a Grafana stack/token is available):
     mappings 0 → `idle`, 1 → `running`;
   - **Prefill remaining keys** stat: `max(cached_prefill_remaining{job=~"$job"})`;
     optional **Prefill total keys** using `max(cached_prefill_keys{job=~"$job"})`;
-  - **Prefill restored bytes (total)** stat:
+  - **Prefill bytes (total)** stat:
     `sum(cached_prefill_bytes_total{job=~"$job"})`, human-readable bytes unit;
   - **Entry-list save errors (total)** stat:
     `sum(cached_entry_list_save_errors_total{job=~"$job"})`, thresholds/warn color
@@ -251,13 +252,13 @@ New:
 - `docs/adr/0007-entry-list-prefill.md` — decision record.
 
 Changed:
-- `internal/domain/cache.go` — `PrefillKeys` / `Prefill` on the cache seam, Stats
+- `internal/domain/cache.go` — `EntryListKeys` / `Prefill` on the cache seam, Stats
   prefill fields, `PrefillResult` enum, and record methods/docs.
 - `internal/domain/policy.go` — ordered-key accessor on policy seam.
 - `internal/domain/index.go` — `IsListingKey`.
 - `internal/domain/entrylist.go` (or `inspect.go`) — store interface.
 - `internal/infra/memorycache/wtinylfu.go` — eviction-order key walk.
-- `internal/infra/memorycache/cache.go` — `PrefillKeys`, `Prefill` + prefill path in `fill` (skip admission/sketch, skip existing key), prefill/save observation counters.
+- `internal/infra/memorycache/cache.go` — `EntryListKeys`, `Prefill` + prefill path in `fill` (skip admission/sketch, skip existing key), prefill/save observation counters.
 - `internal/infra/memorycache/cache_test.go` / `wtinylfu_test.go` — seam tests for prefill and ordering.
 - `internal/infra/config/config.go` — typed keys, defaults, validation, coupling warning, `config.Cache` fields.
 - `internal/infra/config/config_test.go` — defaults/parsing/validation/warning tests.
@@ -293,7 +294,7 @@ Changed:
 
 ## Steps
 
-- [x] Add `IsListingKey` and cache/policy prefill seam (`PrefillKeys`, `Prefill`);
+- [x] Add `IsListingKey` and cache/policy prefill seam (`EntryListKeys`, `Prefill`);
       implement in `memorycache` with an admission-skipping fill mode that does not
       touch sketch/gate/serving counters, preserves accounting/cap invariants, and
       skips existing keys.
@@ -334,7 +335,7 @@ Changed:
     never exceeds cap; honors reservation budget;
   - prefill reads are paced by `cache.prefill_bytes_per_sec` (observable with a
     small synthetic rate; cancellation still immediate), and 0 disables pacing;
-  - persisted/restored priority order keeps higher-priority keys under a smaller cap;
+  - persisted/prefilled priority order keeps higher-priority keys under a smaller cap;
   - prefill does not advance fill/rule/gate/sketch serving counters;
   - observation: `/api/stats` prefill object and `/metrics` series show active/total/
     remaining/loaded/bytes/skipped/failed (and save errors) correctly for disabled,
